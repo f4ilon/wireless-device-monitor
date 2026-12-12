@@ -1,0 +1,25 @@
+pub mod single_instance;
+pub mod theme;
+
+pub use theme::{ThemeMode, system_theme};
+
+#[cfg(not(windows))]
+compile_error!("Wireless Device Monitor supports Windows only.");
+
+pub mod paths {
+    use std::path::PathBuf;
+
+    /// Returns the per-user data directory used by the application.
+    #[must_use]
+    pub fn data_dir() -> PathBuf {
+        std::env::var_os("LOCALAPPDATA")
+            .map_or_else(std::env::temp_dir, PathBuf::from)
+            .join("WDM")
+    }
+
+    /// Returns the directory containing rolling log files.
+    #[must_use]
+    pub fn log_dir() -> PathBuf {
+        data_dir().join("logs")
+    }
+}
