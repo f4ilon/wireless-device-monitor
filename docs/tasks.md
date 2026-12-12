@@ -1,0 +1,129 @@
+# Задачи WDM
+
+Живой журнал выполненных и запланированных работ. Обновляется в том же коммите, что и сама задача.
+
+**Легенда:** `[x]` — выполнено, `[~]` — в работе, `[ ]` — запланировано.
+
+## Выполнено
+
+### Требования и процесс
+
+- [x] Черновик требований WDM 2.0 (`draft.txt`, локальный файл, не в git).
+- [x] Правила работы агентов и инварианты проекта (`AGENTS.md`, локальный файл, не в git).
+- [x] Ревизия архитектуры: `docs/architecture.md`, `docs/database.md` (PR #1).
+- [x] Живой журнал задач (`docs/tasks.md`).
+- [x] `.gitignore` для рабочих файлов агентов и артефактов сборки.
+
+### Этап 0 — каркас
+
+- [x] Cargo-проект: lib + bin, edition 2024, MSVC, `rust-version = 1.95`.
+- [x] Зависимости: `eframe` 0.38 (glow), `windows` 0.101, `tracing`, `tracing-subscriber`, `tracing-appender`, `anyhow`, `thiserror`.
+- [x] Окно-заглушка 480×720 с минимальным размером 360×480.
+- [x] Тема Windows 11: светлая/тёмная по системной настройке, палитра и отступы.
+- [x] Логирование в `%LOCALAPPDATA%\WDM\logs` + stderr, уровень через `RUST_LOG`.
+- [x] Single instance: именованный mutex, фокус существующего окна.
+- [x] Базовая модель ядра: `Device`, `DeviceId`, `ProviderId`, `Transport`, `DeviceCategory`, `ConnectionState`, `BatteryState`, `BatteryReading`, `BatterySlot`, `Confidence`, `EndpointKey`, `HardwareKey`.
+- [x] Юнит-тесты модели: границы заряда, порядок `Confidence`, слияние состояний подключения.
+- [x] CI: GitHub Actions на `windows-latest` (fmt, clippy, tests, release build).
+- [x] Локальные проверки: `fmt`, `clippy -D warnings`, 9 unit-тестов, release build.
+- [x] Smoke-тест: окно открывается, лог пишется, второй экземпляр завершается и фокусирует первый.
+- [x] `rust-toolchain.toml` (stable), `.gitattributes`, `README.md`.
+
+## В работе
+
+- [~] Этап 0: PR и merge в `main`.
+
+## Запланировано
+
+### Этап 1 — модель, хранение, менеджер провайдеров
+
+- [ ] SQLite-слой `src/storage/`: `rusqlite` (`bundled`), WAL, `busy_timeout`, внешние ключи.
+- [ ] Схема БД и миграции через `PRAGMA user_version` (см. `docs/database.md`).
+- [ ] Репозиторий: устройства, алиасы, `battery_latest`, `battery_history`, `notification_state`.
+- [ ] Фоновый воркер записи: батчинг, дедупликация истории, ретенция 30 дней.
+- [ ] `IdentityResolver`: корреляция `EndpointKey` ↔ `HardwareKey` ↔ `DeviceId`, ручные merge/unmerge.
+- [ ] `ProviderManager`: команды, события, планировщик опроса, слияние снимков, диагностика.
+- [ ] `config.json`: версия схемы, миграции, устойчивость к повреждённому файлу.
+- [ ] Тесты: миграции, слияние источников, дедупликация, идентичность, ретенция.
+
+### Этап 2 — обнаружение устройств Windows
+
+- [ ] PnP-обнаружение через `CfgMgr32` / `SetupAPI`: дерево устройств, `ContainerId`, `InstanceId`.
+- [ ] WinRT `DeviceWatcher` для событий Classic/BLE (если подтвердится на практике).
+- [ ] Перечисление USB HID через `hidapi`: VID/PID, usage page, serial, путь интерфейса.
+- [ ] Группировка HID-коллекций одного физического устройства по `ContainerId`.
+- [ ] BLE-сканирование через `btleplug`: адаптеры, периферия, пассивное наблюдение.
+- [ ] Отображение устройств без данных о заряде (`BatteryState::Unsupported`).
+- [ ] Антидребезг подключения/отключения и окно стабилизации после выхода из сна.
+- [ ] Фикстуры и аппаратные тесты с реальными устройствами.
+
+### Этап 3 — Bluetooth Classic и BLE
+
+- [ ] GATT Battery Service `0x180F` / characteristic `0x2A19`, подписка на notifications.
+- [ ] `DEVPKEY_Bluetooth_BatteryLevel` через `CM_Get_DevNode_PropertyW`, best-effort.
+- [ ] Bluetooth Classic через PnP/WinRT/HID, без попыток лишних подключений.
+- [ ] Кэш последнего значения, `is_stale`, поведение `Sleeping`.
+- [ ] Планировщик резервного опроса (5–15 минут, настраиваемо).
+
+### Этап 4 — универсальный USB HID
+
+- [ ] `MetadataOnly` / `PassiveRead` для стандартных страниц `0x84` (Power Device) и `0x85` (Battery System).
+- [ ] `SafeQuery` только по белому списку `VID:PID + usage_page + usage_id`.
+- [ ] Запрет мутирующих команд (DPI, подсветка, макросы, прошивка).
+- [ ] Топология «USB-ресивер ↔ дочерние устройства» по слотам.
+- [ ] Обработка занятых устройств и backoff при конфликте с фирменным ПО.
+
+### Этап 5 — исследование 2.4 GHz протоколов
+
+- [ ] `docs/providers/logitech.md` (Unifying, Bolt, Lightspeed).
+- [ ] `docs/providers/razer.md` (HyperSpeed, Bluetooth).
+- [ ] `docs/providers/steelseries.md`, `corsair.md`, `asus-rog.md`, `hyperx.md`.
+- [ ] Для каждого вендора: VID/PID, report ID, команда `SafeQuery`, формат ответа, поведение в сне, ограничения.
+- [ ] Тестовые устройства и записанные фикстуры отчётов.
+
+### Этап 6 — интеграции производителей
+
+- [ ] Logitech.
+- [ ] Razer.
+- [ ] SteelSeries.
+- [ ] Corsair.
+- [ ] ASUS / ROG.
+- [ ] HyperX.
+- [ ] Остальные вендоры по мере появления документированных протоколов.
+
+### Этап 7 — системный интерфейс Windows 11
+
+- [ ] Загрузка Segoe UI Variable и Segoe Fluent Icons.
+- [ ] Системный акцентный цвет (DWM / реестр), а не фиксированный.
+- [ ] Карточки устройств: иконка категории, транспорт, статус, заряд, слоты, время обновления, источник.
+- [ ] Состояния `Known` / `Unsupported` / `Unknown` / `is_stale` и `Sleeping`.
+- [ ] Настройки: тема, пороги, скрытие устройств, переименование, merge/unmerge.
+- [ ] Доступность: клавиатура, AccessKit, high contrast.
+- [ ] Тёмная тема нативной рамки окна.
+
+### Этап 8 — трей, уведомления, автозапуск
+
+- [ ] Иконка и контекстное меню трея (`Shell_NotifyIcon`).
+- [ ] Toast-уведомления о низком заряде с гистерезисом.
+- [ ] Опциональный автозапуск (HKCU Run), по умолчанию выключен.
+- [ ] Сворачивание в трей вместо закрытия (настраиваемо).
+
+### Этап 9 — совместимость и поставка
+
+- [ ] Заполнить `docs/compatibility.md` по протестированным устройствам.
+- [ ] Регрессионный чек-лист для Windows 10/11.
+- [ ] Portable-сборка.
+- [ ] Установщик.
+- [ ] Решение по MSIX.
+
+## Технический бэклог
+
+- [ ] Заменить поиск окна по заголовку на надёжный IPC между экземплярами.
+- [ ] Вынести `core`/`providers` в workspace-crates при росте проекта.
+- [ ] Выбрать лицензию репозитория.
+- [ ] Настроить branch protection для `main`.
+- [ ] Добавить `docs/adr/0001-single-crate-vs-workspace.md`.
+- [ ] Добавить `docs/adr/0002-storage-sqlite.md`.
+- [ ] Проверить поведение на Windows 10 21H2+.
+- [ ] Проверить сценарии сна/пробуждения и док-станций.
+- [ ] Локализация: вынести строки, добавить английский язык.
