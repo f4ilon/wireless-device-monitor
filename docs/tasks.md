@@ -62,7 +62,7 @@
 - [x] Антидребезг отключения 2 с и агрегация `ConnectionState` по состояниям эндпоинтов.
 - [x] Тесты: 56 + `#[ignore]` аппаратные тесты для BLE/PnP/HID.
 - [x] Локальные проверки: `fmt`, `clippy`, `test --all-features`, smoke-запуск.
-- [ ] PR: squash-merge в `main`, ветка удалена.
+- [x] PR #5: squash-merge в `main`, ветка удалена.
 
 ## В работе
 
