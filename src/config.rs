@@ -15,8 +15,8 @@ const DEFAULT_POLL_INTERVAL_SECS: u64 = 300;
 const DEFAULT_LOW_BATTERY_THRESHOLD: u8 = 20;
 const DEFAULT_HISTORY_RETENTION_DAYS: u16 = 30;
 
-const MIN_POLL_INTERVAL_SECS: u64 = 10;
-const MAX_POLL_INTERVAL_SECS: u64 = 3600;
+const MIN_POLL_INTERVAL_SECS: u64 = 5 * 60;
+const MAX_POLL_INTERVAL_SECS: u64 = 15 * 60;
 const MIN_RETENTION_DAYS: u16 = 7;
 const MAX_RETENTION_DAYS: u16 = 90;
 
@@ -218,7 +218,7 @@ mod tests {
     fn roundtrip_through_file() {
         let path = test_path("roundtrip");
         let config = Config {
-            poll_interval_secs: 60,
+            poll_interval_secs: 600,
             low_battery_threshold: 15,
             ..Config::default()
         };
@@ -277,7 +277,7 @@ mod tests {
         let path = test_path("unknown-fields");
         fs::write(
             &path,
-            r#"{"schema_version":1,"poll_interval_secs":42,"future_flag":true}"#,
+            r#"{"schema_version":1,"poll_interval_secs":900,"future_flag":true}"#,
         )
         .expect("write config");
 
@@ -285,7 +285,7 @@ mod tests {
         let LoadOutcome::Loaded(config) = loaded else {
             panic!("expected an existing config");
         };
-        assert_eq!(config.poll_interval_secs, 42);
+        assert_eq!(config.poll_interval_secs, 900);
         assert_eq!(config.low_battery_threshold, 20);
     }
 }

@@ -6,9 +6,9 @@
 
 ## Статус
 
-Этап 2c — системные события: пауза опроса при засыпании, 5-секундное окно стабилизации после пробуждения и пере-энумерация по уведомлениям CfgMgr32. Провайдеры PnP/HID/BLE и debounce работают.
+Этап 3 — чтение заряда: BLE GATT Battery Service (`0x180F`/`0x2A19`) с notifications, системное свойство `DEVPKEY_Bluetooth_BatteryLevel` для Classic/аудио, кэш и `is_stale`, резервный опрос 5–15 минут.
 
-Следующий этап — чтение заряда Bluetooth Classic и BLE (GATT Battery Service, системное свойство Windows).
+Следующий этап — универсальный USB HID (стандартные страницы Battery/Power Device, `SafeQuery` по белому списку).
 
 ## Данные приложения
 

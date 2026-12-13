@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     sync::mpsc::{Receiver, RecvTimeoutError, Sender},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use thiserror::Error;
@@ -27,6 +27,7 @@ use windows::core::{GUID, PCWSTR};
 
 use crate::{
     core::{
+        battery::{BatteryReading, BatterySlot, Confidence},
         connection::ConnectionState,
         device::{DeviceCategory, ProviderId, Transport},
         identity::{EndpointKey, HardwareKey},
@@ -36,6 +37,8 @@ use crate::{
         ProviderWorker,
     },
 };
+
+pub mod battery;
 
 pub const PROVIDER_ID: &str = "windows_pnp";
 const RESCAN_INTERVAL: Duration = Duration::from_secs(30);
@@ -56,7 +59,11 @@ impl ProviderWorker for WindowsPnpProvider {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities::default()
+        Capabilities {
+            push_events: false,
+            safe_query: true,
+            battery_service: false,
+        }
     }
 
     fn run(self: Box<Self>, commands: Receiver<ProviderCommand>, events: Sender<ProviderEvent>) {
@@ -74,45 +81,66 @@ impl ProviderWorker for WindowsPnpProvider {
             };
 
             match command {
-                ProviderCommand::Enumerate => match enumerate_present() {
-                    Ok(snapshots) => {
-                        let _ = events.send(ProviderEvent::EndpointsDiscovered {
-                            provider: ProviderId::new(PROVIDER_ID),
-                            snapshots,
-                        });
-                    }
-                    Err(error) => {
-                        let _ = events.send(ProviderEvent::ProviderDiagnostic {
-                            provider: ProviderId::new(PROVIDER_ID),
-                            error: ProviderError::new(error.to_string()),
-                        });
-                    }
-                },
+                ProviderCommand::Enumerate => {
+                    publish_scan(&events, enumerate_present());
+                }
                 ProviderCommand::SystemResume => {
                     paused = false;
-                    match enumerate_present() {
-                        Ok(snapshots) => {
-                            let _ = events.send(ProviderEvent::EndpointsDiscovered {
-                                provider: ProviderId::new(PROVIDER_ID),
-                                snapshots,
-                            });
-                        }
-                        Err(error) => {
-                            let _ = events.send(ProviderEvent::ProviderDiagnostic {
-                                provider: ProviderId::new(PROVIDER_ID),
-                                error: ProviderError::new(error.to_string()),
-                            });
-                        }
-                    }
+                    publish_scan(&events, enumerate_present());
                 }
                 ProviderCommand::Suspend => paused = true,
-                ProviderCommand::Refresh(_) => {
-                    // PnP is metadata-only in this stage; no battery reads.
+                ProviderCommand::Refresh(endpoint) => {
+                    publish_battery(
+                        &events,
+                        &endpoint,
+                        battery::read_level_for_instance(&endpoint.native_id),
+                    );
                 }
                 ProviderCommand::Shutdown => break,
             }
         }
     }
+}
+
+fn publish_scan(events: &Sender<ProviderEvent>, scan: Result<PnpScan, PnpError>) {
+    match scan {
+        Ok(scan) => {
+            let _ = events.send(ProviderEvent::EndpointsDiscovered {
+                provider: ProviderId::new(PROVIDER_ID),
+                snapshots: scan.snapshots,
+            });
+            for (endpoint, level) in scan.batteries {
+                publish_battery(events, &endpoint, Some(level));
+            }
+        }
+        Err(error) => {
+            let _ = events.send(ProviderEvent::ProviderDiagnostic {
+                provider: ProviderId::new(PROVIDER_ID),
+                error: ProviderError::new(error.to_string()),
+            });
+        }
+    }
+}
+
+fn publish_battery(events: &Sender<ProviderEvent>, endpoint: &EndpointKey, level: Option<u8>) {
+    let Some(level) = level else {
+        debug!(endpoint = %endpoint.native_id, "Bluetooth battery level is unavailable");
+        return;
+    };
+    let Ok(reading) = BatteryReading::new(
+        level,
+        None,
+        SystemTime::now(),
+        Confidence::Medium,
+        ProviderId::new(PROVIDER_ID),
+    ) else {
+        return;
+    };
+    let _ = events.send(ProviderEvent::BatteryUpdated {
+        endpoint: endpoint.clone(),
+        slot: BatterySlot::Main,
+        reading,
+    });
 }
 
 struct NodeInfo {
@@ -122,6 +150,13 @@ struct NodeInfo {
     container_id: String,
     mac: Option<String>,
     transport: Transport,
+    battery_level: Option<u8>,
+}
+
+/// One PnP enumeration result: endpoints plus best-effort battery properties.
+pub struct PnpScan {
+    pub snapshots: Vec<EndpointSnapshot>,
+    pub batteries: Vec<(EndpointKey, u8)>,
 }
 
 /// Enumerates present PnP nodes and groups them by physical device.
@@ -129,8 +164,9 @@ struct NodeInfo {
 /// # Errors
 ///
 /// Returns an error when the device list cannot be read from CfgMgr32.
-pub fn enumerate_present() -> Result<Vec<EndpointSnapshot>, PnpError> {
+pub fn enumerate_present() -> Result<PnpScan, PnpError> {
     let mut selected: HashMap<String, (i32, EndpointSnapshot)> = HashMap::new();
+    let mut container_batteries: HashMap<String, u8> = HashMap::new();
 
     for instance_id in device_instance_ids()? {
         if !is_relevant(&instance_id) {
@@ -141,6 +177,11 @@ pub fn enumerate_present() -> Result<Vec<EndpointSnapshot>, PnpError> {
         };
         if is_noise(&node.name) {
             continue;
+        }
+        if let Some(level) = node.battery_level {
+            container_batteries
+                .entry(node.container_id.clone())
+                .or_insert(level);
         }
 
         let mut snapshot = EndpointSnapshot::new(
@@ -165,18 +206,29 @@ pub fn enumerate_present() -> Result<Vec<EndpointSnapshot>, PnpError> {
         }
     }
 
-    let mut snapshots: Vec<EndpointSnapshot> = selected
-        .into_values()
-        .map(|(_, snapshot)| snapshot)
-        .collect();
+    let mut snapshots: Vec<EndpointSnapshot> = Vec::with_capacity(selected.len());
+    let mut batteries = Vec::new();
+    for (container_id, (_, snapshot)) in selected {
+        if let Some(level) = container_batteries.get(&container_id) {
+            batteries.push((snapshot.key.clone(), *level));
+        }
+        snapshots.push(snapshot);
+    }
     snapshots.sort_by(|left, right| {
         left.name
             .to_lowercase()
             .cmp(&right.name.to_lowercase())
             .then_with(|| left.key.native_id.cmp(&right.key.native_id))
     });
-    debug!(count = snapshots.len(), "PnP enumeration finished");
-    Ok(snapshots)
+    debug!(
+        count = snapshots.len(),
+        batteries = batteries.len(),
+        "PnP enumeration finished"
+    );
+    Ok(PnpScan {
+        snapshots,
+        batteries,
+    })
 }
 
 fn device_instance_ids() -> Result<Vec<String>, PnpError> {
@@ -217,22 +269,7 @@ fn device_instance_ids() -> Result<Vec<String>, PnpError> {
 }
 
 fn read_node(instance_id: &str) -> Option<NodeInfo> {
-    let wide: Vec<u16> = instance_id
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut devinst = 0u32;
-    let result = unsafe {
-        CM_Locate_DevNodeW(
-            &mut devinst,
-            PCWSTR::from_raw(wide.as_ptr()),
-            CM_LOCATE_DEVNODE_NORMAL,
-        )
-    };
-    if result != CR_SUCCESS {
-        debug!(instance_id, code = result.0, "CM_Locate_DevNodeW failed");
-        return None;
-    }
+    let devinst = locate_devnode(instance_id)?;
 
     let container_id = read_guid(devinst, &DEVPKEY_Device_ContainerId)
         .map(|guid| format_guid(&guid).to_lowercase())?;
@@ -253,7 +290,28 @@ fn read_node(instance_id: &str) -> Option<NodeInfo> {
         container_id,
         mac: mac_from_instance(instance_id),
         transport: transport_from_instance(instance_id),
+        battery_level: battery::read_level(devinst),
     })
+}
+
+fn locate_devnode(instance_id: &str) -> Option<u32> {
+    let wide: Vec<u16> = instance_id
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut devinst = 0u32;
+    let result = unsafe {
+        CM_Locate_DevNodeW(
+            &mut devinst,
+            PCWSTR::from_raw(wide.as_ptr()),
+            CM_LOCATE_DEVNODE_NORMAL,
+        )
+    };
+    if result != CR_SUCCESS {
+        debug!(instance_id, code = result.0, "CM_Locate_DevNodeW failed");
+        return None;
+    }
+    Some(devinst)
 }
 
 /// Reads `DEVPKEY_Device_ContainerId` for a HID interface path.
@@ -554,12 +612,15 @@ mod tests {
     #[test]
     #[ignore = "requires Bluetooth hardware"]
     fn enumerates_real_pnp_devices() {
-        let snapshots = enumerate_present().expect("PnP enumeration");
-        for snapshot in snapshots {
+        let scan = enumerate_present().expect("PnP enumeration");
+        for snapshot in scan.snapshots {
             println!(
                 "{} {:?} {:?}",
                 snapshot.name, snapshot.category, snapshot.transport
             );
+        }
+        for (endpoint, level) in scan.batteries {
+            println!("{} battery {}%", endpoint.native_id, level);
         }
     }
 }

@@ -3740,6 +3740,7 @@ dependencies = [
  "anyhow",
  "btleplug",
  "eframe",
+ "futures-util",
  "hidapi",
  "rusqlite",
  "serde",

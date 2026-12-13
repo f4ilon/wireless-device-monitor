@@ -15,6 +15,7 @@ eframe = { version = "0.38", default-features = false, features = [
     "glow",
     "system_fonts",
 ] }
+futures-util = "0.3"
 hidapi = "2.6.7"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
