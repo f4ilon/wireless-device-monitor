@@ -6,9 +6,9 @@
 
 ## Статус
 
-Этап 3 — чтение заряда: BLE GATT Battery Service (`0x180F`/`0x2A19`) с notifications, системное свойство `DEVPKEY_Bluetooth_BatteryLevel` для Classic/аудио, кэш и `is_stale`, резервный опрос 5–15 минут.
+Этап 4 — универсальный USB HID: стандартные battery pages через `HidP`, backoff при занятых устройствах, белый список `SafeQuery`. Топология слотов ресиверов ждёт исследования протоколов.
 
-Следующий этап — универсальный USB HID (стандартные страницы Battery/Power Device, `SafeQuery` по белому списку).
+Следующий этап — исследование 2.4 GHz протоколов (Logitech, Razer, SteelSeries и др.).
 
 ## Данные приложения
 
