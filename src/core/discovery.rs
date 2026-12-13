@@ -16,7 +16,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     core::{
-        battery::{BatteryReading, BatterySlot, BatteryState},
+        battery::{BatteryReading, BatterySlot, BatteryState, STALE_TTL},
         connection::ConnectionState,
         device::{Device, DeviceCategory, DeviceId, Transport},
         identity::{DeviceProfile, EndpointKey},
@@ -27,7 +27,8 @@ use crate::{
 };
 
 const TICK_INTERVAL: Duration = Duration::from_millis(100);
-const STALE_AFTER_MS: i64 = 30 * 60 * 1000;
+const STALE_AFTER_MS: i64 = STALE_TTL.as_millis() as i64;
+const FRESHNESS_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const DISCONNECT_DEBOUNCE: Duration = Duration::from_secs(2);
 
 /// Errors produced while starting discovery.
@@ -81,7 +82,7 @@ pub fn spawn(
         vec![
             Box::new(crate::providers::windows::WindowsPnpProvider),
             Box::new(crate::providers::hid::HidProvider),
-            Box::new(crate::providers::ble::BleProvider),
+            Box::new(crate::providers::ble::BleProvider::new(poll_interval)),
         ],
         DISCONNECT_DEBOUNCE,
         Some(monitor),
@@ -164,6 +165,7 @@ struct DiscoveryService {
     dirty: bool,
     reconcile_at: Instant,
     reconciled: bool,
+    next_freshness_check: Instant,
 }
 
 impl DiscoveryService {
@@ -209,6 +211,7 @@ impl DiscoveryService {
             dirty: false,
             reconcile_at: Instant::now() + Duration::from_secs(5),
             reconciled: false,
+            next_freshness_check: Instant::now() + FRESHNESS_CHECK_INTERVAL,
         }
     }
 
@@ -238,6 +241,10 @@ impl DiscoveryService {
                 if !self.reconciled && now >= self.reconcile_at {
                     self.reconcile_missing();
                     self.reconciled = true;
+                }
+                if now >= self.next_freshness_check {
+                    self.mark_expired_batteries();
+                    self.next_freshness_check = now + FRESHNESS_CHECK_INTERVAL;
                 }
             }
             if self.dirty && !self.publish() {
@@ -409,6 +416,9 @@ impl DiscoveryService {
 
             device.connection = connection;
             device.last_seen = now;
+            if connection != ConnectionState::Connected {
+                device.battery.mark_stale();
+            }
             if !device.sources.contains(&provider) {
                 device.sources.push(provider.clone());
             }
@@ -458,10 +468,24 @@ impl DiscoveryService {
             return;
         };
 
+        let now = SystemTime::now();
         let mut slots = match &device.battery {
             BatteryState::Known { slots, .. } => slots.clone(),
             BatteryState::Unsupported | BatteryState::Unknown => BTreeMap::new(),
         };
+        let replaced = match slots.get(&slot) {
+            Some(existing) => reading.supersedes(existing, now),
+            None => true,
+        };
+        if !replaced {
+            debug!(
+                endpoint = %endpoint.native_id,
+                slot = slot.as_str(),
+                "kept the preferred battery source"
+            );
+            return;
+        }
+
         slots.insert(slot, reading.clone());
         let primary = slots
             .get(&BatterySlot::Main)
@@ -473,7 +497,7 @@ impl DiscoveryService {
             slots,
             is_stale: false,
         };
-        let now = SystemTime::now();
+        device.battery.mark_expired(now);
         device.last_seen = now;
         device.connection = connection;
         self.dirty = true;
@@ -516,6 +540,9 @@ impl DiscoveryService {
 
         device.connection = state;
         device.last_seen = SystemTime::now();
+        if state != ConnectionState::Connected {
+            device.battery.mark_stale();
+        }
         self.dirty = true;
 
         if let Some(writer) = self.storage.handle() {
@@ -562,6 +589,20 @@ impl DiscoveryService {
             .fold(ConnectionState::Unknown, ConnectionState::merge)
     }
 
+    /// Ages cached battery readings so the UI can show them as stale.
+    fn mark_expired_batteries(&mut self) {
+        let now = SystemTime::now();
+        let mut changed = false;
+        for device in self.devices.values_mut() {
+            if device.battery.mark_expired(now) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.dirty = true;
+        }
+    }
+
     /// Marks persisted devices that no provider has reported as disconnected.
     fn reconcile_missing(&mut self) {
         let missing: Vec<DeviceId> = self
@@ -581,6 +622,7 @@ impl DiscoveryService {
             };
             device.connection = ConnectionState::Disconnected;
             device.last_seen = now;
+            device.battery.mark_stale();
             if let Some(writer) = self.storage.handle() {
                 let _ = writer.send(StorageCommand::TouchDevice {
                     device_id,
@@ -759,6 +801,35 @@ mod tests {
         let path = directory.path().join("wdm.db");
         let storage = Storage::open(&path, 30).expect("storage");
         (directory, storage)
+    }
+
+    fn battery_reading(percent: u8, observed_at: SystemTime) -> BatteryReading {
+        BatteryReading::new(
+            percent,
+            None,
+            observed_at,
+            Confidence::High,
+            ProviderId::new("fake"),
+        )
+        .expect("reading")
+    }
+
+    fn test_device(id: &DeviceId, battery: BatteryState) -> Device {
+        Device {
+            id: id.clone(),
+            name: "Test mouse".into(),
+            custom_name: None,
+            vendor: None,
+            model: None,
+            category: DeviceCategory::Mouse,
+            active_transport: Transport::Ble,
+            known_transports: vec![Transport::Ble],
+            parent_receiver: None,
+            connection: ConnectionState::Connected,
+            battery,
+            last_seen: SystemTime::now(),
+            sources: vec![ProviderId::new("fake")],
+        }
     }
 
     fn wait_for_snapshot(handle: &DiscoveryHandle) -> Arc<Vec<Device>> {
@@ -982,5 +1053,142 @@ mod tests {
             service.connection_for(&device_id),
             ConnectionState::Connected
         );
+    }
+
+    #[test]
+    fn removal_keeps_the_cached_battery_and_marks_it_stale() {
+        let (_directory, storage) = temporary_storage();
+        let (publisher, _snapshots) = mpsc::channel();
+        let mut service = DiscoveryService::new(
+            storage,
+            Vec::new(),
+            Duration::from_secs(60),
+            Vec::new(),
+            publisher,
+            Duration::from_secs(2),
+            None,
+            mpsc::channel().1,
+        );
+
+        let device_id = DeviceId::new("test-device");
+        let endpoint = EndpointKey::new("ble", "endpoint-1");
+        service.devices.insert(
+            device_id.clone(),
+            test_device(
+                &device_id,
+                BatteryState::known(battery_reading(64, SystemTime::now())),
+            ),
+        );
+        service
+            .endpoints
+            .insert(endpoint.clone(), device_id.clone());
+        service
+            .endpoint_states
+            .insert(endpoint.clone(), ConnectionState::Connected);
+
+        service.remove_endpoint(&endpoint);
+
+        let device = &service.devices[&device_id];
+        assert_eq!(device.connection, ConnectionState::Disconnected);
+        match &device.battery {
+            BatteryState::Known {
+                primary, is_stale, ..
+            } => {
+                assert_eq!(primary.percent(), 64);
+                assert!(*is_stale);
+            }
+            other => panic!("expected a cached known battery, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fresher_medium_reading_does_not_override_fresh_high_confidence() {
+        let (_directory, storage) = temporary_storage();
+        let (publisher, _snapshots) = mpsc::channel();
+        let mut service = DiscoveryService::new(
+            storage,
+            Vec::new(),
+            Duration::from_secs(60),
+            Vec::new(),
+            publisher,
+            Duration::from_secs(2),
+            None,
+            mpsc::channel().1,
+        );
+
+        let device_id = DeviceId::new("test-device");
+        let endpoint = EndpointKey::new("ble", "endpoint-1");
+        service.devices.insert(
+            device_id.clone(),
+            test_device(
+                &device_id,
+                BatteryState::known(battery_reading(80, SystemTime::now())),
+            ),
+        );
+        service
+            .endpoints
+            .insert(endpoint.clone(), device_id.clone());
+
+        let medium = BatteryReading::new(
+            60,
+            None,
+            SystemTime::now(),
+            Confidence::Medium,
+            ProviderId::new("windows_pnp"),
+        )
+        .expect("reading");
+        service.apply_battery(&endpoint, BatterySlot::Main, medium);
+        assert_eq!(
+            service.devices[&device_id]
+                .battery
+                .primary()
+                .map(BatteryReading::percent),
+            Some(80)
+        );
+
+        let high = battery_reading(79, SystemTime::now());
+        service.apply_battery(&endpoint, BatterySlot::Main, high);
+        assert_eq!(
+            service.devices[&device_id]
+                .battery
+                .primary()
+                .map(BatteryReading::percent),
+            Some(79)
+        );
+    }
+
+    #[test]
+    fn old_battery_readings_become_stale() {
+        let (_directory, storage) = temporary_storage();
+        let (publisher, _snapshots) = mpsc::channel();
+        let mut service = DiscoveryService::new(
+            storage,
+            Vec::new(),
+            Duration::from_secs(60),
+            Vec::new(),
+            publisher,
+            Duration::from_secs(2),
+            None,
+            mpsc::channel().1,
+        );
+
+        let device_id = DeviceId::new("test-device");
+        service.devices.insert(
+            device_id.clone(),
+            test_device(
+                &device_id,
+                BatteryState::known(battery_reading(
+                    44,
+                    SystemTime::now() - STALE_TTL - Duration::from_secs(1),
+                )),
+            ),
+        );
+
+        service.mark_expired_batteries();
+
+        assert!(matches!(
+            service.devices[&device_id].battery,
+            BatteryState::Known { is_stale: true, .. }
+        ));
     }
 }

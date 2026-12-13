@@ -47,7 +47,7 @@ impl HardwareKey {
     pub fn key_value(&self) -> String {
         match self {
             Self::WindowsContainerId(value) => value.trim().to_lowercase(),
-            Self::BluetoothMac(value) => value.trim().to_lowercase(),
+            Self::BluetoothMac(value) => normalize_bluetooth_mac(value),
             Self::UsbVidPidSerial { vid, pid, serial } => {
                 format!("{vid:04x}:{pid:04x}:{}", serial.trim().to_lowercase())
             }
@@ -75,6 +75,20 @@ impl HardwareKey {
             _ => None,
         }
     }
+}
+
+/// Canonical Bluetooth address form used by storage and identity lookups.
+///
+/// Windows PnP instance IDs carry the address without separators, while
+/// `btleplug` reports it as `aa:bb:cc:dd:ee:ff`. Both must compare equal so a
+/// device discovered through PnP and BLE resolves to the same `DeviceId`.
+#[must_use]
+pub fn normalize_bluetooth_mac(value: &str) -> String {
+    value
+        .chars()
+        .filter(|unit| *unit != ':' && *unit != '-' && !unit.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 /// Result of resolving endpoint keys to one logical device.
@@ -358,6 +372,22 @@ mod tests {
         assert_eq!(
             resolver.resolve(&profile(), &[]),
             Err(IdentityError::NoKeys)
+        );
+    }
+
+    #[test]
+    fn bluetooth_macs_are_canonicalized_across_providers() {
+        assert_eq!(
+            HardwareKey::BluetoothMac("AA:BB:CC:DD:EE:FF".into()).key_value(),
+            "aabbccddeeff"
+        );
+        assert_eq!(
+            HardwareKey::BluetoothMac("aabbccddeeff".into()).key_value(),
+            "aabbccddeeff"
+        );
+        assert_eq!(
+            HardwareKey::BluetoothMac("AA-BB-CC-DD-EE-FF".into()).key_value(),
+            "aabbccddeeff"
         );
     }
 

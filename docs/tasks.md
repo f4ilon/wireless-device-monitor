@@ -74,23 +74,25 @@
 - [x] Локальные проверки: `fmt`, `clippy`, `test --all-features`, smoke с реальной регистрацией уведомлений.
 - [x] PR #6: squash-merge в `main`, ветка удалена.
 
+### Этап 3 — Bluetooth Classic и BLE
+
+- [x] GATT Battery Service `0x180F` / characteristic `0x2A19`: чтение, подписка на notifications, таймауты подключения и чтения.
+- [x] `DEVPKEY_Bluetooth_BatteryLevel` через `CM_Get_DevNode_PropertyW`, best-effort, `Confidence::Medium`.
+- [x] Bluetooth Classic через PnP-свойство, без лишних подключений к аудиоустройствам.
+- [x] Кэш последнего значения, `is_stale` при отключении и по TTL 30 минут, приоритет источников по `Confidence`/свежести.
+- [x] Резервный опрос 5–15 минут: интервал конфигурации, ограниченный этим диапазоном.
+- [x] Тесты: 74 (GATT/DEVPKEY-парсинг, приоритеты, устаревание, окно стабилизации).
+- [ ] PR: squash-merge в `main`, ветка удалена.
+
 ## В работе
 
 Нет активных задач.
 
 ## Следующая задача
 
-- [ ] Этап 3 — Bluetooth Classic и BLE: чтение заряда (см. ниже).
+- [ ] Этап 4 — универсальный USB HID: чтение заряда (см. ниже).
 
 ## Запланировано
-
-### Этап 3 — Bluetooth Classic и BLE
-
-- [ ] GATT Battery Service `0x180F` / characteristic `0x2A19`, подписка на notifications.
-- [ ] `DEVPKEY_Bluetooth_BatteryLevel` через `CM_Get_DevNode_PropertyW`, best-effort.
-- [ ] Bluetooth Classic через PnP/WinRT/HID, без попыток лишних подключений.
-- [ ] Кэш последнего значения, `is_stale`, поведение `Sleeping`.
-- [ ] Планировщик резервного опроса (5–15 минут, настраиваемо).
 
 ### Этап 4 — универсальный USB HID
 
