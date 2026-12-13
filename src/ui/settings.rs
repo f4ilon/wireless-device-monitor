@@ -20,7 +20,7 @@ pub struct SettingsOutcome {
 
 /// Renders the settings page.
 pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> SettingsOutcome {
-    let colors = palette(state.theme, state.accent);
+    let colors = palette(state.theme, state.accent, state.high_contrast);
     let width = ui.available_width();
     let mut outcome = SettingsOutcome::default();
 

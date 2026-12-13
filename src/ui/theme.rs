@@ -20,9 +20,12 @@ pub struct Palette {
     pub track: Color32,
 }
 
-/// Returns the palette for the given theme and system accent.
+/// Returns the palette for the given theme, system accent and contrast mode.
 #[must_use]
-pub fn palette(mode: ThemeMode, accent: Color32) -> Palette {
+pub fn palette(mode: ThemeMode, accent: Color32, high_contrast: bool) -> Palette {
+    if high_contrast {
+        return high_contrast_palette();
+    }
     let accent = readable_accent(mode, accent);
     match mode {
         ThemeMode::Dark => Palette {
@@ -52,6 +55,23 @@ pub fn palette(mode: ThemeMode, accent: Color32) -> Palette {
     }
 }
 
+/// High contrast palette that ignores the system accent.
+#[must_use]
+pub const fn high_contrast_palette() -> Palette {
+    Palette {
+        panel: Color32::BLACK,
+        card: Color32::BLACK,
+        border: Color32::WHITE,
+        text: Color32::WHITE,
+        muted: Color32::WHITE,
+        accent: Color32::from_rgb(255, 255, 0),
+        success: Color32::from_rgb(0, 255, 0),
+        warning: Color32::from_rgb(255, 255, 0),
+        danger: Color32::from_rgb(255, 80, 80),
+        track: Color32::from_rgb(70, 70, 70),
+    }
+}
+
 /// Keeps the system accent legible on the active background.
 #[must_use]
 pub fn readable_accent(mode: ThemeMode, accent: Color32) -> Color32 {
@@ -76,9 +96,9 @@ fn blend(base: Color32, overlay: Color32, amount: f32) -> Color32 {
 }
 
 /// Applies fonts, visuals and spacing for the active theme.
-pub fn apply(context: &egui::Context, mode: ThemeMode, accent: Color32) {
+pub fn apply(context: &egui::Context, mode: ThemeMode, accent: Color32, high_contrast: bool) {
     install_fonts(context);
-    let colors = palette(mode, accent);
+    let colors = palette(mode, accent, high_contrast);
 
     let (theme, preference) = match mode {
         ThemeMode::Light => (egui::Theme::Light, egui::ThemePreference::Light),
@@ -158,9 +178,17 @@ mod tests {
 
     #[test]
     fn palette_keeps_contrasting_text() {
-        let dark = palette(ThemeMode::Dark, Color32::from_rgb(0, 120, 215));
+        let dark = palette(ThemeMode::Dark, Color32::from_rgb(0, 120, 215), false);
         assert_ne!(dark.text, dark.card);
-        let light = palette(ThemeMode::Light, Color32::from_rgb(0, 120, 215));
+        let light = palette(ThemeMode::Light, Color32::from_rgb(0, 120, 215), false);
         assert_ne!(light.text, light.card);
+    }
+
+    #[test]
+    fn high_contrast_ignores_the_system_accent() {
+        let colors = palette(ThemeMode::Light, Color32::from_rgb(0, 120, 215), true);
+        assert_eq!(colors.panel, Color32::BLACK);
+        assert_eq!(colors.text, Color32::WHITE);
+        assert_eq!(colors.accent, Color32::from_rgb(255, 255, 0));
     }
 }

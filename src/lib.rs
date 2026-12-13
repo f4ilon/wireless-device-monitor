@@ -11,7 +11,7 @@ pub mod ui;
 
 use anyhow::Context as _;
 
-const APP_NAME: &str = "Wireless Device Monitor";
+pub(crate) const APP_NAME: &str = "Wireless Device Monitor";
 const MUTEX_NAME: &str = r"Local\WirelessDeviceMonitor.SingleInstance";
 
 /// Starts the application.
@@ -67,9 +67,11 @@ pub fn run() -> anyhow::Result<()> {
     };
     let accent_rgb = platform::system_accent().unwrap_or([0, 120, 215]);
     let accent = eframe::egui::Color32::from_rgb(accent_rgb[0], accent_rgb[1], accent_rgb[2]);
+    let high_contrast = platform::high_contrast();
     tracing::info!(
         ?theme,
         ?accent_rgb,
+        high_contrast,
         preference = ?config.theme,
         "system theme and accent detected"
     );
@@ -88,12 +90,13 @@ pub fn run() -> anyhow::Result<()> {
         APP_NAME,
         options,
         Box::new(move |creation_context| {
-            ui::theme::apply(&creation_context.egui_ctx, theme, accent);
+            ui::theme::apply(&creation_context.egui_ctx, theme, accent, high_contrast);
             Ok(Box::new(app::WdmApp::new(
                 config,
                 config_path,
                 theme,
                 accent,
+                high_contrast,
                 initial_devices,
                 discovery,
             )))

@@ -106,6 +106,15 @@ impl Storage {
         repository::battery_latest(&self.read, device_id)
     }
 
+    /// Lists the persistent hardware aliases bound to a device.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when the query fails.
+    pub fn aliases(&self, device_id: &DeviceId) -> Result<Vec<repository::AliasRow>, StorageError> {
+        repository::list_aliases(&self.read, device_id)
+    }
+
     /// Returns the history window for one slot.
     ///
     /// # Errors
