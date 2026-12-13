@@ -13,6 +13,9 @@ use crate::core::{
     identity::{EndpointKey, HardwareKey},
 };
 
+pub mod hid;
+pub mod windows;
+
 /// What a provider can do without blocking the UI thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Capabilities {

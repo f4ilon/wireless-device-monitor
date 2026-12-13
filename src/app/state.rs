@@ -2,8 +2,7 @@ use crate::{core::device::Device, platform::ThemeMode};
 
 /// UI-facing application state.
 ///
-/// Later stages replace the empty device list with a snapshot produced by the
-/// discovery core.
+/// The device list is replaced by snapshots published by discovery.
 pub struct AppState {
     pub devices: Vec<Device>,
     pub theme: ThemeMode,
@@ -11,10 +10,7 @@ pub struct AppState {
 
 impl AppState {
     #[must_use]
-    pub fn new(theme: ThemeMode) -> Self {
-        Self {
-            devices: Vec::new(),
-            theme,
-        }
+    pub fn new(theme: ThemeMode, devices: Vec<Device>) -> Self {
+        Self { devices, theme }
     }
 }

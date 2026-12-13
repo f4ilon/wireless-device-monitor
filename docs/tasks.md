@@ -43,24 +43,32 @@
 - [x] Локальные проверки: `fmt`, `clippy -D warnings`, `test --all-features`, smoke-запуск с созданием БД и конфига.
 - [x] PR #3: squash-merge в `main`, ветка удалена.
 
+### Этап 2a — обнаружение устройств Windows (PnP + HID)
+
+- [x] PnP-обнаружение Bluetooth-узлов через `CfgMgr32`: `InstanceId`, `ContainerId`, FriendlyName/Manufacturer, MAC из InstanceId.
+- [x] Перечисление USB HID через `hidapi`: VID/PID, usage page/usage, serial, путь интерфейса.
+- [x] Группировка HID-коллекций одного устройства по `ContainerId`, fallback `VID:PID:serial`.
+- [x] Координатор `core::discovery`: `IdentityResolver`, запись в БД, публикация снимков в UI.
+- [x] Отображение устройств без данных о заряде (`BatteryState::Unsupported` / `Unknown`) в карточках.
+- [x] Периодическая ре-энумерация (30 с) и сверка списка: отключённые устройства не остаются `Connected`.
+- [x] Тесты: 52 (парсинг PnP/HID, группировка, identity, координатор).
+- [x] Локальные проверки: `fmt`, `clippy -D warnings`, `test --all-features`, smoke-запуск с реальными устройствами.
+- [x] PR #4: squash-merge в `main`, ветка удалена.
+
 ## В работе
 
 Нет активных задач.
 
 ## Следующая задача
 
-- [ ] Этап 2 — обнаружение устройств Windows (см. ниже).
+- [ ] Этап 2b — BLE, WinRT-события, антидребезг (см. ниже).
 
 ## Запланировано
 
-### Этап 2 — обнаружение устройств Windows
+### Этап 2b — BLE и события
 
-- [ ] PnP-обнаружение через `CfgMgr32` / `SetupAPI`: дерево устройств, `ContainerId`, `InstanceId`.
 - [ ] WinRT `DeviceWatcher` для событий Classic/BLE (если подтвердится на практике).
-- [ ] Перечисление USB HID через `hidapi`: VID/PID, usage page, serial, путь интерфейса.
-- [ ] Группировка HID-коллекций одного физического устройства по `ContainerId`.
 - [ ] BLE-сканирование через `btleplug`: адаптеры, периферия, пассивное наблюдение.
-- [ ] Отображение устройств без данных о заряде (`BatteryState::Unsupported`).
 - [ ] Антидребезг подключения/отключения и окно стабилизации после выхода из сна.
 - [ ] Фикстуры и аппаратные тесты с реальными устройствами.
 

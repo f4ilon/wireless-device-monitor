@@ -20,7 +20,7 @@ use crate::core::{battery::BatterySlot, device::DeviceId};
 
 use migrations::{MigrationOutcome, run as run_migrations};
 use repository::{BatteryRow, DeviceRow};
-use worker::StorageWorker;
+pub use worker::{StorageCommand, StorageWorker};
 
 /// Errors produced by the storage layer.
 #[derive(Debug, Error)]
