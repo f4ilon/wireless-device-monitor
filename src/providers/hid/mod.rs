@@ -365,4 +365,16 @@ mod tests {
         let snapshots = group_interfaces(vec![generic, specific]);
         assert_eq!(snapshots[0].name, "Logitech G915");
     }
+
+    #[test]
+    #[ignore = "requires a HID device"]
+    fn enumerates_real_hid_devices() {
+        let snapshots = enumerate().expect("HID enumeration");
+        for snapshot in snapshots {
+            println!(
+                "{} {:?} {:?}",
+                snapshot.name, snapshot.category, snapshot.transport
+            );
+        }
+    }
 }

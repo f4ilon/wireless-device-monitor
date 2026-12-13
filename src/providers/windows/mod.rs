@@ -528,4 +528,16 @@ mod tests {
     fn prefers_specific_names() {
         assert!(name_score("Logitech MX Master 3S") > name_score("USB Input Device"));
     }
+
+    #[test]
+    #[ignore = "requires Bluetooth hardware"]
+    fn enumerates_real_pnp_devices() {
+        let snapshots = enumerate_present().expect("PnP enumeration");
+        for snapshot in snapshots {
+            println!(
+                "{} {:?} {:?}",
+                snapshot.name, snapshot.category, snapshot.transport
+            );
+        }
+    }
 }

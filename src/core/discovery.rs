@@ -27,6 +27,7 @@ use crate::{
 
 const TICK_INTERVAL: Duration = Duration::from_millis(100);
 const STALE_AFTER_MS: i64 = 30 * 60 * 1000;
+const DISCONNECT_DEBOUNCE: Duration = Duration::from_secs(2);
 
 /// Errors produced while starting discovery.
 #[derive(Debug, Error)]
@@ -78,6 +79,7 @@ pub fn spawn(
         vec![
             Box::new(crate::providers::windows::WindowsPnpProvider),
             Box::new(crate::providers::hid::HidProvider),
+            Box::new(crate::providers::ble::BleProvider),
         ],
     )
 }
@@ -93,6 +95,22 @@ pub fn spawn_with_providers(
     poll_interval: Duration,
     providers: Vec<Box<dyn ProviderWorker>>,
 ) -> Result<DiscoveryHandle, DiscoveryError> {
+    spawn_with_options(
+        storage,
+        initial,
+        poll_interval,
+        providers,
+        DISCONNECT_DEBOUNCE,
+    )
+}
+
+fn spawn_with_options(
+    storage: Storage,
+    initial: Vec<Device>,
+    poll_interval: Duration,
+    providers: Vec<Box<dyn ProviderWorker>>,
+    disconnect_debounce: Duration,
+) -> Result<DiscoveryHandle, DiscoveryError> {
     let (publisher, snapshots) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
@@ -100,8 +118,14 @@ pub fn spawn_with_providers(
     let thread = thread::Builder::new()
         .name("wdm-discovery".to_owned())
         .spawn(move || {
-            let mut service =
-                DiscoveryService::new(storage, initial, poll_interval, providers, publisher);
+            let mut service = DiscoveryService::new(
+                storage,
+                initial,
+                poll_interval,
+                providers,
+                publisher,
+                disconnect_debounce,
+            );
             service.run(&stop_thread);
         })?;
 
@@ -117,6 +141,9 @@ struct DiscoveryService {
     storage: Storage,
     devices: HashMap<DeviceId, Device>,
     endpoints: HashMap<EndpointKey, DeviceId>,
+    endpoint_states: HashMap<EndpointKey, ConnectionState>,
+    pending_removals: HashMap<EndpointKey, Instant>,
+    disconnect_debounce: Duration,
     publisher: Sender<Arc<Vec<Device>>>,
     dirty: bool,
     reconcile_at: Instant,
@@ -130,6 +157,7 @@ impl DiscoveryService {
         poll_interval: Duration,
         providers: Vec<Box<dyn ProviderWorker>>,
         publisher: Sender<Arc<Vec<Device>>>,
+        disconnect_debounce: Duration,
     ) -> Self {
         let mut manager = crate::core::provider_manager::ProviderManager::new(poll_interval);
         for provider in providers {
@@ -150,6 +178,9 @@ impl DiscoveryService {
             storage,
             devices,
             endpoints: HashMap::new(),
+            endpoint_states: HashMap::new(),
+            pending_removals: HashMap::new(),
+            disconnect_debounce,
             publisher,
             dirty: false,
             reconcile_at: Instant::now() + Duration::from_secs(5),
@@ -167,6 +198,7 @@ impl DiscoveryService {
             for event in events {
                 self.handle_event(event);
             }
+            self.flush_removals(Instant::now());
             if !self.reconciled && Instant::now() >= self.reconcile_at {
                 self.reconcile_missing();
                 self.reconciled = true;
@@ -206,14 +238,14 @@ impl DiscoveryService {
                     .cloned()
                     .collect();
                 for endpoint in stale {
-                    self.remove_endpoint(&endpoint);
+                    self.schedule_removal(&endpoint);
                 }
                 for snapshot in snapshots {
                     self.apply_snapshot(snapshot);
                 }
             }
             ProviderEvent::EndpointUpdated(snapshot) => self.apply_snapshot(snapshot),
-            ProviderEvent::EndpointRemoved(endpoint) => self.remove_endpoint(&endpoint),
+            ProviderEvent::EndpointRemoved(endpoint) => self.schedule_removal(&endpoint),
             ProviderEvent::BatteryUpdated {
                 endpoint,
                 slot,
@@ -253,8 +285,12 @@ impl DiscoveryService {
         };
         self.endpoints
             .insert(snapshot.key.clone(), device_id.clone());
+        self.endpoint_states
+            .insert(snapshot.key.clone(), snapshot.connection);
+        self.pending_removals.remove(&snapshot.key);
 
         let now = SystemTime::now();
+        let connection = self.connection_for(&device_id);
         let mut metadata_changed = false;
         let metadata = {
             let device = self
@@ -270,7 +306,7 @@ impl DiscoveryService {
                     active_transport: snapshot.transport,
                     known_transports: transport_list(snapshot.transport),
                     parent_receiver: None,
-                    connection: snapshot.connection,
+                    connection,
                     battery: BatteryState::Unknown,
                     last_seen: now,
                     sources: vec![provider.clone()],
@@ -294,10 +330,9 @@ impl DiscoveryService {
                 device.category = snapshot.category;
                 metadata_changed = true;
             }
-            if snapshot.connection.is_active()
-                && snapshot.transport != Transport::Unknown
+            if snapshot.transport != Transport::Unknown
                 && (device.active_transport == Transport::Unknown
-                    || snapshot.transport == Transport::UsbHid)
+                    || (snapshot.connection.is_active() && snapshot.transport == Transport::UsbHid))
                 && device.active_transport != snapshot.transport
             {
                 device.active_transport = snapshot.transport;
@@ -309,7 +344,7 @@ impl DiscoveryService {
                 device.known_transports.push(snapshot.transport);
             }
 
-            device.connection = device.connection.merge(snapshot.connection);
+            device.connection = connection;
             device.last_seen = now;
             if !device.sources.contains(&provider) {
                 device.sources.push(provider.clone());
@@ -337,7 +372,7 @@ impl DiscoveryService {
         }
         let _ = writer.send(StorageCommand::TouchDevice {
             device_id,
-            state: ConnectionState::Connected,
+            state: connection,
             now: repository::unix_millis(now),
         });
         self.dirty = true;
@@ -353,6 +388,9 @@ impl DiscoveryService {
             debug!(endpoint = %endpoint.native_id, "battery from unknown endpoint");
             return;
         };
+        self.endpoint_states
+            .insert(endpoint.clone(), ConnectionState::Connected);
+        let connection = self.connection_for(&device_id);
         let Some(device) = self.devices.get_mut(&device_id) else {
             return;
         };
@@ -372,13 +410,14 @@ impl DiscoveryService {
             slots,
             is_stale: false,
         };
-        device.last_seen = SystemTime::now();
-        device.connection = ConnectionState::Connected;
+        let now = SystemTime::now();
+        device.last_seen = now;
+        device.connection = connection;
         self.dirty = true;
 
         if let Some(writer) = self.storage.handle() {
             let row = repository::BatteryRow {
-                device_id,
+                device_id: device_id.clone(),
                 slot,
                 percent: reading.percent(),
                 charging: reading.charging(),
@@ -387,6 +426,11 @@ impl DiscoveryService {
                 observed_at: repository::unix_millis(reading.observed_at()),
             };
             let _ = writer.record_battery(row);
+            let _ = writer.send(StorageCommand::TouchDevice {
+                device_id,
+                state: connection,
+                now: repository::unix_millis(now),
+            });
         }
     }
 
@@ -394,24 +438,62 @@ impl DiscoveryService {
         let Some(device_id) = self.endpoints.remove(endpoint) else {
             return;
         };
-        if self.endpoints.values().any(|mapped| mapped == &device_id) {
-            return;
-        }
+        self.endpoint_states.remove(endpoint);
+        self.pending_removals.remove(endpoint);
+
+        let connection = self.connection_for(&device_id);
+        let state = if connection == ConnectionState::Unknown {
+            ConnectionState::Disconnected
+        } else {
+            connection
+        };
         let Some(device) = self.devices.get_mut(&device_id) else {
             return;
         };
 
-        device.connection = ConnectionState::Disconnected;
+        device.connection = state;
         device.last_seen = SystemTime::now();
         self.dirty = true;
 
         if let Some(writer) = self.storage.handle() {
             let _ = writer.send(StorageCommand::TouchDevice {
                 device_id,
-                state: ConnectionState::Disconnected,
+                state,
                 now: repository::unix_millis(device.last_seen),
             });
         }
+    }
+
+    /// Defers a disconnect so a transient provider gap does not flicker the UI.
+    fn schedule_removal(&mut self, endpoint: &EndpointKey) {
+        if !self.endpoints.contains_key(endpoint) {
+            return;
+        }
+        let deadline = Instant::now() + self.disconnect_debounce;
+        self.pending_removals
+            .entry(endpoint.clone())
+            .or_insert(deadline);
+    }
+
+    fn flush_removals(&mut self, now: Instant) {
+        let expired: Vec<EndpointKey> = self
+            .pending_removals
+            .iter()
+            .filter(|(_, deadline)| **deadline <= now)
+            .map(|(endpoint, _)| endpoint.clone())
+            .collect();
+        for endpoint in expired {
+            self.pending_removals.remove(&endpoint);
+            self.remove_endpoint(&endpoint);
+        }
+    }
+
+    fn connection_for(&self, device_id: &DeviceId) -> ConnectionState {
+        self.endpoints
+            .iter()
+            .filter(|(_, mapped)| *mapped == device_id)
+            .filter_map(|(endpoint, _)| self.endpoint_states.get(endpoint).copied())
+            .fold(ConnectionState::Unknown, ConnectionState::merge)
     }
 
     /// Marks persisted devices that no provider has reported as disconnected.
@@ -682,5 +764,95 @@ mod tests {
     fn prefers_specific_names_over_generic_hid_names() {
         assert!(name_score("MX Master 3S") > name_score("HID 046D:C548"));
         assert!(name_score("MX Master 3S") > name_score("USB Input Device"));
+    }
+
+    #[test]
+    fn debounces_endpoint_removal() {
+        let (_directory, storage) = temporary_storage();
+        let (publisher, _snapshots) = mpsc::channel();
+        let mut service = DiscoveryService::new(
+            storage,
+            Vec::new(),
+            Duration::from_secs(60),
+            Vec::new(),
+            publisher,
+            Duration::from_millis(100),
+        );
+
+        let device_id = DeviceId::new("test-device");
+        let endpoint = EndpointKey::new("fake", "endpoint-1");
+        service.devices.insert(
+            device_id.clone(),
+            Device {
+                id: device_id.clone(),
+                name: "Test mouse".into(),
+                custom_name: None,
+                vendor: None,
+                model: None,
+                category: DeviceCategory::Mouse,
+                active_transport: Transport::Ble,
+                known_transports: vec![Transport::Ble],
+                parent_receiver: None,
+                connection: ConnectionState::Connected,
+                battery: BatteryState::Unknown,
+                last_seen: SystemTime::now(),
+                sources: vec![ProviderId::new("fake")],
+            },
+        );
+        service
+            .endpoints
+            .insert(endpoint.clone(), device_id.clone());
+        service
+            .endpoint_states
+            .insert(endpoint.clone(), ConnectionState::Connected);
+
+        service.schedule_removal(&endpoint);
+        assert!(service.endpoints.contains_key(&endpoint));
+
+        service.flush_removals(Instant::now() + Duration::from_millis(50));
+        assert_eq!(
+            service.devices[&device_id].connection,
+            ConnectionState::Connected
+        );
+
+        service.flush_removals(Instant::now() + Duration::from_millis(200));
+        assert!(!service.endpoints.contains_key(&endpoint));
+        assert_eq!(
+            service.devices[&device_id].connection,
+            ConnectionState::Disconnected
+        );
+    }
+
+    #[test]
+    fn connection_is_the_strongest_endpoint_state() {
+        let (_directory, storage) = temporary_storage();
+        let (publisher, _snapshots) = mpsc::channel();
+        let mut service = DiscoveryService::new(
+            storage,
+            Vec::new(),
+            Duration::from_secs(60),
+            Vec::new(),
+            publisher,
+            Duration::from_secs(2),
+        );
+
+        let device_id = DeviceId::new("test-device");
+        let connected = EndpointKey::new("hid", "usb");
+        let paired = EndpointKey::new("ble", "ble");
+        service
+            .endpoints
+            .insert(connected.clone(), device_id.clone());
+        service.endpoints.insert(paired.clone(), device_id.clone());
+        service
+            .endpoint_states
+            .insert(connected, ConnectionState::Connected);
+        service
+            .endpoint_states
+            .insert(paired, ConnectionState::Paired);
+
+        assert_eq!(
+            service.connection_for(&device_id),
+            ConnectionState::Connected
+        );
     }
 }

@@ -13,6 +13,7 @@ use crate::core::{
     identity::{EndpointKey, HardwareKey},
 };
 
+pub mod ble;
 pub mod hid;
 pub mod windows;
 
