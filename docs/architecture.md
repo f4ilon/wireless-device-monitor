@@ -63,6 +63,7 @@
 ```text
 src/
 ├── main.rs                  # Точка входа, single-instance mutex, инициализация слоёв
+├── config.rs                # config.json: схема, значения по умолчанию, восстановление
 ├── app/
 │   ├── mod.rs               # Цикл eframe::App, диспетчеризация UI-действий
 │   ├── state.rs             # AppState: иммутабельный срез устройств, фильтры, UI-настройки
@@ -79,6 +80,7 @@ src/
 │   ├── schema.rs            # DDL-схема SQLite
 │   ├── migrations.rs        # Миграции через PRAGMA user_version
 │   ├── repository.rs        # Чтение/запись таблиц devices, device_aliases, battery_readings
+│   ├── identity.rs          # SQLite-адаптер IdentityStore
 │   └── worker.rs            # Выделенный поток записи в SQLite (батчинг, ретенция, WAL checkpoint)
 ├── providers/
 │   ├── mod.rs               # ProviderWorker, ProviderCommand, ProviderEvent, Capabilities
