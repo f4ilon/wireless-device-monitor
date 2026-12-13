@@ -21,6 +21,7 @@
 | `hyperx_haste_request.hex` | prefix 2 | Pulsefire Haste 2 request |
 | `mchose_g7_response.hex` | full | MCHOSE G7 46% reply |
 | `atk_v75x_response.hex` | prefix 10 | ATK V75X 62% reply |
+| `sinowealth_wlmouse_max.hex` | full | WLmouse Beast X Max 96% capture |
 | `alienware_reply.hex` | prefix 4 | Alienware Pro 92% reply |
 
 Полные 64/90-байтные кадры добавляются после аппаратного захвата; префиксы

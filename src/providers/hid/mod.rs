@@ -19,6 +19,7 @@ use crate::{
     providers::{
         Capabilities, EndpointSnapshot, ProviderCommand, ProviderError, ProviderEvent,
         ProviderWorker,
+        manufacturers::{self, DeviceView, VendorDevice, VendorReading},
     },
 };
 
@@ -110,10 +111,10 @@ fn publish_scan(events: &Sender<ProviderEvent>, scan: Result<HidScan, HidError>)
                 provider: ProviderId::new(PROVIDER_ID),
                 snapshots: scan.snapshots,
             });
-            for (endpoint, level) in scan.batteries {
+            for (endpoint, sample) in scan.batteries {
                 let Ok(reading) = crate::core::battery::BatteryReading::new(
-                    level,
-                    None,
+                    sample.percent,
+                    sample.charging,
                     std::time::SystemTime::now(),
                     crate::core::battery::Confidence::High,
                     ProviderId::new(PROVIDER_ID),
@@ -139,7 +140,7 @@ fn publish_scan(events: &Sender<ProviderEvent>, scan: Result<HidScan, HidError>)
 /// Enumeration result: grouped devices plus standard HID battery readings.
 pub struct HidScan {
     pub snapshots: Vec<EndpointSnapshot>,
-    pub batteries: Vec<(EndpointKey, u8)>,
+    pub batteries: Vec<(EndpointKey, VendorReading)>,
 }
 
 /// Enumerates HID interfaces and groups collections of one physical device.
@@ -181,34 +182,70 @@ pub fn enumerate_with_backoff(backoff: &mut HashMap<String, Backoff>) -> Result<
     let now = Instant::now();
     let mut snapshots = Vec::new();
     let mut batteries = Vec::new();
-    for (key, snapshot, paths) in group_devices(interfaces) {
+    for (key, snapshot, group_interfaces) in group_devices(interfaces) {
+        let mut children = Vec::new();
         if backoff.get(&key).is_none_or(|entry| entry.ready(now)) {
-            let mut level = None;
+            let mut samples: Vec<VendorDevice> = Vec::new();
             let mut failed = false;
-            for path in &paths {
-                match battery::read_standard_battery(path) {
-                    Ok(Some(value)) => {
-                        level = Some(value);
+
+            for interface in &group_interfaces {
+                let view = DeviceView {
+                    path: &interface.path,
+                    vendor_id: interface.vendor_id,
+                    product_id: interface.product_id,
+                    usage_page: interface.usage_page,
+                    usage: interface.usage,
+                };
+                let Some(protocol) = manufacturers::find(&view) else {
+                    continue;
+                };
+                match protocol.read(&api, &view) {
+                    Ok(devices) if !devices.is_empty() => {
+                        samples = devices;
                         break;
                     }
-                    Ok(None) => {}
+                    Ok(_) => {}
                     Err(_) => failed = true,
                 }
             }
-            match level {
-                Some(value) => {
-                    batteries.push((snapshot.key.clone(), value));
-                    backoff.remove(&key);
+
+            if samples.is_empty() {
+                for interface in &group_interfaces {
+                    match battery::read_standard_battery(&interface.path) {
+                        Ok(Some(value)) => {
+                            samples.push(VendorDevice::new(VendorReading {
+                                percent: value,
+                                charging: None,
+                            }));
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(_) => failed = true,
+                    }
                 }
-                None if failed => {
+            }
+
+            if samples.is_empty() {
+                if failed {
                     backoff.entry(key).or_default().fail(now);
-                }
-                None => {
+                } else {
                     backoff.remove(&key);
+                }
+            } else {
+                backoff.remove(&key);
+                if snapshot.category == DeviceCategory::Receiver {
+                    for sample in samples {
+                        let (child, reading) = receiver_child(&snapshot, sample);
+                        batteries.push((child.key.clone(), reading));
+                        children.push(child);
+                    }
+                } else if let Some(sample) = samples.into_iter().next() {
+                    batteries.push((snapshot.key.clone(), sample.reading));
                 }
             }
         }
         snapshots.push(snapshot);
+        snapshots.extend(children);
     }
 
     debug!(
@@ -220,6 +257,39 @@ pub fn enumerate_with_backoff(backoff: &mut HashMap<String, Backoff>) -> Result<
         snapshots,
         batteries,
     })
+}
+
+/// Builds the endpoint snapshot of one device behind a receiver collection.
+///
+/// Receiver slots are addressed by `receiver_key` (the receiver's native id) and
+/// `slot`, so the logical device keeps stable identity while the dongle stays
+/// plugged in. Product names come from the vendor protocol when available.
+fn receiver_child(
+    receiver: &EndpointSnapshot,
+    sample: VendorDevice,
+) -> (EndpointSnapshot, VendorReading) {
+    let slot = sample.slot.unwrap_or(0);
+    let name = sample.name.unwrap_or_else(|| {
+        format!(
+            "{} · устройство {}",
+            receiver.name,
+            u16::from(slot).saturating_add(1)
+        )
+    });
+    let mut child = EndpointSnapshot::new(
+        EndpointKey::new(PROVIDER_ID, format!("{}#{slot}", receiver.key.native_id)),
+        name,
+        sample.category.unwrap_or(DeviceCategory::Other),
+        Transport::UsbReceiver24Ghz,
+    );
+    child.receiver_slot = Some(slot);
+    child.parent_receiver = Some(receiver.key.clone());
+    child.connection = ConnectionState::Connected;
+    child.add_keys([HardwareKey::ReceiverChild {
+        receiver_key: receiver.key.native_id.clone(),
+        slot,
+    }]);
+    (child, sample.reading)
 }
 
 /// Backoff state for a device whose standard battery cannot be read.
@@ -251,7 +321,9 @@ pub fn group_interfaces(interfaces: Vec<HidInterface>) -> Vec<EndpointSnapshot> 
         .collect()
 }
 
-fn group_devices(interfaces: Vec<HidInterface>) -> Vec<(String, EndpointSnapshot, Vec<String>)> {
+fn group_devices(
+    interfaces: Vec<HidInterface>,
+) -> Vec<(String, EndpointSnapshot, Vec<HidInterface>)> {
     struct Group {
         name: String,
         vendor: Option<String>,
@@ -259,7 +331,7 @@ fn group_devices(interfaces: Vec<HidInterface>) -> Vec<(String, EndpointSnapshot
         category: DeviceCategory,
         keys: Vec<HardwareKey>,
         representative_path: String,
-        paths: Vec<String>,
+        interfaces: Vec<HidInterface>,
     }
 
     let mut groups: HashMap<String, Group> = HashMap::new();
@@ -299,7 +371,7 @@ fn group_devices(interfaces: Vec<HidInterface>) -> Vec<(String, EndpointSnapshot
             category,
             keys: Vec::new(),
             representative_path: interface.path.clone(),
-            paths: Vec::new(),
+            interfaces: Vec::new(),
         });
 
         if name_score(&display_name) > name_score(&group.name) {
@@ -340,12 +412,16 @@ fn group_devices(interfaces: Vec<HidInterface>) -> Vec<(String, EndpointSnapshot
             &mut group.keys,
             HardwareKey::InterfacePath(interface.path.clone()),
         );
-        if !group.paths.contains(&interface.path) {
-            group.paths.push(interface.path.clone());
+        if !group
+            .interfaces
+            .iter()
+            .any(|existing| existing.path == interface.path)
+        {
+            group.interfaces.push(interface.clone());
         }
     }
 
-    let mut devices: Vec<(String, EndpointSnapshot, Vec<String>)> = groups
+    let mut devices: Vec<(String, EndpointSnapshot, Vec<HidInterface>)> = groups
         .into_iter()
         .map(|(key, group)| {
             let category = if is_receiver_name(&group.name) {
@@ -363,7 +439,7 @@ fn group_devices(interfaces: Vec<HidInterface>) -> Vec<(String, EndpointSnapshot
             snapshot.model = group.model;
             snapshot.connection = ConnectionState::Connected;
             snapshot.hardware_keys = group.keys;
-            (key, snapshot, group.paths)
+            (key, snapshot, group.interfaces)
         })
         .collect();
 
@@ -547,6 +623,49 @@ mod tests {
 
         let snapshots = group_interfaces(vec![generic, specific]);
         assert_eq!(snapshots[0].name, "Logitech G915");
+    }
+
+    #[test]
+    fn receiver_children_get_slot_identity_and_parent() {
+        let mut receiver_interface = interface("path-1", Some("container-1"), 0xFF00, 0x0001);
+        receiver_interface.product = Some("USB Receiver".into());
+        let snapshots = group_interfaces(vec![receiver_interface]);
+        let receiver = &snapshots[0];
+        assert_eq!(receiver.category, DeviceCategory::Receiver);
+
+        let reading = VendorReading {
+            percent: 55,
+            charging: Some(false),
+        };
+        let (child, child_reading) = receiver_child(receiver, VendorDevice::in_slot(2, reading));
+        assert_eq!(child_reading.percent, 55);
+        assert_eq!(child.receiver_slot, Some(2));
+        assert_eq!(child.transport, Transport::UsbReceiver24Ghz);
+        assert_eq!(child.parent_receiver.as_ref(), Some(&receiver.key));
+        assert!(child.hardware_keys.iter().any(|key| matches!(
+            key,
+            HardwareKey::ReceiverChild { receiver_key, slot: 2 } if receiver_key == &receiver.key.native_id
+        )));
+        assert_eq!(child.name, "USB Receiver · устройство 3");
+    }
+
+    #[test]
+    fn protocol_names_are_kept_for_receiver_children() {
+        let mut receiver_interface = interface("path-1", Some("container-1"), 0xFF00, 0x0001);
+        receiver_interface.product = Some("USB Receiver".into());
+        let snapshots = group_interfaces(vec![receiver_interface]);
+        let reading = VendorReading {
+            percent: 90,
+            charging: None,
+        };
+        let (child, _) = receiver_child(
+            &snapshots[0],
+            VendorDevice::in_slot(1, reading)
+                .named("MX Master 3S")
+                .categorized(DeviceCategory::Mouse),
+        );
+        assert_eq!(child.name, "MX Master 3S");
+        assert_eq!(child.category, DeviceCategory::Mouse);
     }
 
     #[test]

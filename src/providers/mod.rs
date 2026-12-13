@@ -15,6 +15,7 @@ use crate::core::{
 
 pub mod ble;
 pub mod hid;
+pub mod manufacturers;
 pub mod windows;
 
 /// What a provider can do without blocking the UI thread.
@@ -40,6 +41,8 @@ pub struct EndpointSnapshot {
     pub connection: ConnectionState,
     pub hardware_keys: Vec<HardwareKey>,
     pub receiver_slot: Option<u8>,
+    /// Receiving endpoint when this device is reachable through a dongle.
+    pub parent_receiver: Option<EndpointKey>,
 }
 
 impl EndpointSnapshot {
@@ -60,6 +63,7 @@ impl EndpointSnapshot {
             connection: ConnectionState::Unknown,
             hardware_keys: Vec::new(),
             receiver_slot: None,
+            parent_receiver: None,
         }
     }
 

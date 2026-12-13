@@ -53,6 +53,10 @@ pub enum StorageCommand {
         category: DeviceCategory,
         transport: Transport,
     },
+    SetParentReceiver {
+        device_id: DeviceId,
+        parent: Option<DeviceId>,
+    },
     UpsertAlias(NewAlias),
     RecordBattery {
         reading: BatteryRow,
@@ -236,6 +240,22 @@ impl StorageWorker {
     /// Returns an error when the writer thread rejects the request.
     pub fn purge_history(&self, older_than: i64) -> Result<usize, StorageError> {
         self.request(|ack| StorageCommand::PurgeHistory { older_than, ack })
+    }
+
+    /// Records the receiver a device is connected through.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the writer thread has stopped.
+    pub fn set_parent_receiver(
+        &self,
+        device_id: &DeviceId,
+        parent: Option<&DeviceId>,
+    ) -> Result<(), StorageError> {
+        self.send(StorageCommand::SetParentReceiver {
+            device_id: device_id.clone(),
+            parent: parent.cloned(),
+        })
     }
 
     fn request<T>(
@@ -434,6 +454,9 @@ fn apply_command(connection: &Connection, command: &StorageCommand) -> Result<()
         }
         StorageCommand::UpsertAlias(alias) => {
             repository::upsert_alias(connection, alias)?;
+        }
+        StorageCommand::SetParentReceiver { device_id, parent } => {
+            repository::set_parent_receiver(connection, device_id, parent.as_ref())?;
         }
         StorageCommand::RecordBattery { reading } => {
             record_battery(connection, reading)?;

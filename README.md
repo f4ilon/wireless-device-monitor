@@ -6,9 +6,9 @@
 
 ## Статус
 
-Этап 5 — исследование 2.4 GHz: документированы Compx/Nordic, Logitech HID++ 2.0, Razer, SteelSeries, Corsair, ASUS ROG, HyperX и ещё ряд семейств (Sinowealth, MCHOSE, VAXEE, NZXT, Keychron, ATK, Lofree, URX, Alienware). Добавлены матрица покрытия и фикстуры.
+Этап 6 — интеграции производителей: реестр `SafeQuery` в `src/providers/manufacturers/` покрывает 16 семейств (Compx/Pulsar/VXE/ATK, Logitech HID++ 2.0, Razer, SteelSeries, ASUS ROG, HyperX, Sinowealth/Glorious/WLmouse/Lamzu, VAXEE, Keychron, ATK V75X, NZXT, Alienware, MCHOSE G7, URX, AM Infinity, JBL Quantum). Реализованы дочерние устройства ресиверов (`ReceiverChild`, слоты Logitech, `parent_receiver` в БД).
 
-Следующий этап — интеграции производителей на основе этих протоколов.
+Следующая задача — аппаратная проверка на реальных устройствах и системный интерфейс Windows 11.
 
 ## Данные приложения
 
