@@ -2,7 +2,7 @@ pub mod single_instance;
 pub mod system_events;
 pub mod theme;
 
-pub use theme::{ThemeMode, system_theme};
+pub use theme::{ThemeMode, system_accent, system_theme};
 
 #[cfg(not(windows))]
 compile_error!("Wireless Device Monitor supports Windows only.");

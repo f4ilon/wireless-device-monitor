@@ -4,7 +4,6 @@ use windows::Win32::{
     Foundation::ERROR_SUCCESS,
     System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
 };
-
 /// Application color theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -37,5 +36,62 @@ pub fn system_theme() -> ThemeMode {
         ThemeMode::Light
     } else {
         ThemeMode::Dark
+    }
+}
+
+/// Reads the Windows accent color used by the taskbar and Start.
+///
+/// `ColorizationColor` is stored as `0xAARRGGBB`. Returns `None` when the value
+/// is missing or fully black, so the caller can use its own fallback.
+#[must_use]
+pub fn system_accent() -> Option<[u8; 3]> {
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            windows::core::w!("Software\\Microsoft\\Windows\\DWM"),
+            windows::core::w!("ColorizationColor"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(std::ptr::from_mut(&mut value).cast::<c_void>()),
+            Some(std::ptr::from_mut(&mut size)),
+        )
+    };
+
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    argb_to_rgb(value)
+}
+
+/// Extracts opaque RGB from an `0xAARRGGBB` value.
+#[must_use]
+pub const fn argb_to_rgb(value: u32) -> Option<[u8; 3]> {
+    let red = ((value >> 16) & 0xFF) as u8;
+    let green = ((value >> 8) & 0xFF) as u8;
+    let blue = (value & 0xFF) as u8;
+    if red == 0 && green == 0 && blue == 0 {
+        None
+    } else {
+        Some([red, green, blue])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_argb_accent() {
+        assert_eq!(argb_to_rgb(0xC4_00_78_D4), Some([0x00, 0x78, 0xD4]));
+        assert_eq!(argb_to_rgb(0xFF_FF_FF_FF), Some([0xFF, 0xFF, 0xFF]));
+    }
+
+    #[test]
+    fn rejects_black_accent() {
+        assert_eq!(argb_to_rgb(0x00_00_00_00), None);
+        assert_eq!(argb_to_rgb(0xC4_00_00_00), None);
     }
 }

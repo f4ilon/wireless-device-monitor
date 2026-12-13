@@ -6,9 +6,9 @@
 
 ## Статус
 
-Этап 6 — интеграции производителей: реестр `SafeQuery` в `src/providers/manufacturers/` покрывает 16 семейств (Compx/Pulsar/VXE/ATK, Logitech HID++ 2.0, Razer, SteelSeries, ASUS ROG, HyperX, Sinowealth/Glorious/WLmouse/Lamzu, VAXEE, Keychron, ATK V75X, NZXT, Alienware, MCHOSE G7, URX, AM Infinity, JBL Quantum). Реализованы дочерние устройства ресиверов (`ReceiverChild`, слоты Logitech, `parent_receiver` в БД).
+Этап 7a — интерфейс Windows 11: Segoe UI Variable, системный акцент, векторные иконки, карточки с зарядом/слотами/состояниями, фильтры, скрытие приёмников с дочерними устройствами, tooltip с источником и уверенностью.
 
-Следующая задача — аппаратная проверка на реальных устройствах и системный интерфейс Windows 11.
+Следующая задача — этап 7b: настройки, переименование и merge устройств, доступность; параллельно — аппаратная проверка протоколов этапа 6.
 
 ## Данные приложения
 
