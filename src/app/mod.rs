@@ -19,9 +19,14 @@ pub struct WdmApp {
 
 impl WdmApp {
     #[must_use]
-    pub fn new(theme: ThemeMode, devices: Vec<Device>, discovery: DiscoveryHandle) -> Self {
+    pub fn new(
+        theme: ThemeMode,
+        accent: egui::Color32,
+        devices: Vec<Device>,
+        discovery: DiscoveryHandle,
+    ) -> Self {
         Self {
-            state: AppState::new(theme, devices),
+            state: AppState::new(theme, accent, devices),
             discovery,
         }
     }
@@ -36,7 +41,7 @@ impl eframe::App for WdmApp {
         ui.ctx().request_repaint_after(Duration::from_millis(250));
 
         egui::CentralPanel::default().show(ui, |ui| {
-            crate::ui::dashboard::show(ui, &self.state);
+            crate::ui::dashboard::show(ui, &mut self.state);
         });
     }
 }

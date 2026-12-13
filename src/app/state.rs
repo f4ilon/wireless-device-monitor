@@ -1,4 +1,46 @@
-use crate::{core::device::Device, platform::ThemeMode};
+use eframe::egui::Color32;
+
+use crate::{
+    core::{
+        battery::BatteryState,
+        connection::ConnectionState,
+        device::{Device, DeviceCategory},
+    },
+    platform::ThemeMode,
+};
+
+/// Quick filter above the device list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeviceFilter {
+    #[default]
+    All,
+    Connected,
+    Sleeping,
+    NoData,
+}
+
+impl DeviceFilter {
+    fn matches(self, device: &Device) -> bool {
+        match self {
+            Self::All => true,
+            Self::Connected => device.connection == ConnectionState::Connected,
+            Self::Sleeping => device.connection == ConnectionState::Sleeping,
+            Self::NoData => matches!(
+                device.battery,
+                BatteryState::Unsupported | BatteryState::Unknown
+            ),
+        }
+    }
+}
+
+/// Counts shown in the header summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Summary {
+    pub total: usize,
+    pub connected: usize,
+    pub sleeping: usize,
+    pub no_data: usize,
+}
 
 /// UI-facing application state.
 ///
@@ -6,11 +48,259 @@ use crate::{core::device::Device, platform::ThemeMode};
 pub struct AppState {
     pub devices: Vec<Device>,
     pub theme: ThemeMode,
+    pub accent: Color32,
+    pub filter: DeviceFilter,
+    /// Receivers with paired devices are hidden from the list by default.
+    pub show_receivers: bool,
 }
 
 impl AppState {
     #[must_use]
-    pub fn new(theme: ThemeMode, devices: Vec<Device>) -> Self {
-        Self { devices, theme }
+    pub fn new(theme: ThemeMode, accent: Color32, devices: Vec<Device>) -> Self {
+        Self {
+            devices,
+            theme,
+            accent,
+            filter: DeviceFilter::default(),
+            show_receivers: false,
+        }
+    }
+
+    /// Returns devices for the list: filter applied, receiver dongles hidden
+    /// while their children are known, connected devices first.
+    #[must_use]
+    pub fn visible_devices(&self) -> Vec<&Device> {
+        let mut devices: Vec<&Device> = self
+            .devices
+            .iter()
+            .filter(|device| !self.is_hidden_receiver(device))
+            .filter(|device| self.filter.matches(device))
+            .collect();
+        devices.sort_by(|left, right| {
+            connection_rank(left)
+                .cmp(&connection_rank(right))
+                .then_with(|| {
+                    left.display_name()
+                        .to_lowercase()
+                        .cmp(&right.display_name().to_lowercase())
+                })
+        });
+        devices
+    }
+
+    /// True when a receiver node should not be shown because its paired
+    /// devices are already listed.
+    #[must_use]
+    pub fn is_hidden_receiver(&self, device: &Device) -> bool {
+        if device.category != DeviceCategory::Receiver || self.show_receivers {
+            return false;
+        }
+        self.devices
+            .iter()
+            .any(|child| child.parent_receiver.as_ref() == Some(&device.id))
+    }
+
+    /// Counts over the logical devices (hidden receivers excluded).
+    #[must_use]
+    pub fn summary(&self) -> Summary {
+        let mut summary = Summary::default();
+        for device in self
+            .devices
+            .iter()
+            .filter(|device| !self.is_hidden_receiver(device))
+        {
+            summary.total += 1;
+            match device.connection {
+                ConnectionState::Connected => summary.connected += 1,
+                ConnectionState::Sleeping => summary.sleeping += 1,
+                _ => {}
+            }
+            if matches!(
+                device.battery,
+                BatteryState::Unsupported | BatteryState::Unknown
+            ) {
+                summary.no_data += 1;
+            }
+        }
+        summary
+    }
+}
+
+const fn connection_rank(device: &Device) -> u8 {
+    match device.connection {
+        ConnectionState::Connected => 0,
+        ConnectionState::Sleeping => 1,
+        ConnectionState::Paired => 2,
+        ConnectionState::Unknown => 3,
+        ConnectionState::Disconnected => 4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use crate::core::{
+        battery::{BatteryReading, BatteryState, Confidence},
+        device::{DeviceId, ProviderId, Transport},
+    };
+
+    use super::*;
+
+    fn device(
+        id: &str,
+        name: &str,
+        category: DeviceCategory,
+        connection: ConnectionState,
+        battery: BatteryState,
+    ) -> Device {
+        Device {
+            id: DeviceId::new(id),
+            name: name.to_owned(),
+            custom_name: None,
+            vendor: None,
+            model: None,
+            category,
+            active_transport: Transport::UsbReceiver24Ghz,
+            known_transports: vec![Transport::UsbReceiver24Ghz],
+            parent_receiver: None,
+            connection,
+            battery,
+            last_seen: SystemTime::now(),
+            sources: vec![ProviderId::new("usb_hid")],
+        }
+    }
+
+    fn known(percent: u8) -> BatteryState {
+        BatteryState::Known {
+            primary: BatteryReading::new(
+                percent,
+                None,
+                SystemTime::now(),
+                Confidence::High,
+                ProviderId::new("usb_hid"),
+            )
+            .expect("reading"),
+            slots: Default::default(),
+            is_stale: false,
+        }
+    }
+
+    #[test]
+    fn hides_receiver_dongles_that_have_children() {
+        let mut receiver = device(
+            "receiver",
+            "2.4G Wireless Receiver",
+            DeviceCategory::Receiver,
+            ConnectionState::Connected,
+            BatteryState::Unsupported,
+        );
+        let mut mouse = device(
+            "mouse",
+            "Lunacy",
+            DeviceCategory::Mouse,
+            ConnectionState::Connected,
+            known(10),
+        );
+        mouse.parent_receiver = Some(receiver.id.clone());
+        receiver.id = DeviceId::new("receiver");
+
+        let mut state = AppState::new(
+            ThemeMode::Dark,
+            Color32::from_rgb(0, 120, 215),
+            vec![receiver, mouse],
+        );
+        let visible = state.visible_devices();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].name, "Lunacy");
+
+        state.show_receivers = true;
+        assert_eq!(state.visible_devices().len(), 2);
+    }
+
+    #[test]
+    fn filters_connected_and_sleeping() {
+        let devices = vec![
+            device(
+                "a",
+                "Mouse",
+                DeviceCategory::Mouse,
+                ConnectionState::Connected,
+                known(80),
+            ),
+            device(
+                "b",
+                "Keyboard",
+                DeviceCategory::Keyboard,
+                ConnectionState::Sleeping,
+                known(60),
+            ),
+            device(
+                "c",
+                "Headset",
+                DeviceCategory::Headset,
+                ConnectionState::Paired,
+                BatteryState::Unsupported,
+            ),
+        ];
+        let mut state = AppState::new(ThemeMode::Dark, Color32::WHITE, devices);
+
+        state.filter = DeviceFilter::Connected;
+        assert_eq!(state.visible_devices().len(), 1);
+        state.filter = DeviceFilter::Sleeping;
+        assert_eq!(state.visible_devices().len(), 1);
+        state.filter = DeviceFilter::NoData;
+        assert_eq!(state.visible_devices().len(), 1);
+        state.filter = DeviceFilter::All;
+        assert_eq!(state.visible_devices().len(), 3);
+    }
+
+    #[test]
+    fn summary_counts_states_and_missing_battery() {
+        let devices = vec![
+            device(
+                "a",
+                "Mouse",
+                DeviceCategory::Mouse,
+                ConnectionState::Connected,
+                known(80),
+            ),
+            device(
+                "b",
+                "Keyboard",
+                DeviceCategory::Keyboard,
+                ConnectionState::Sleeping,
+                BatteryState::Unknown,
+            ),
+        ];
+        let state = AppState::new(ThemeMode::Dark, Color32::WHITE, devices);
+        let summary = state.summary();
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.connected, 1);
+        assert_eq!(summary.sleeping, 1);
+        assert_eq!(summary.no_data, 1);
+    }
+
+    #[test]
+    fn connected_devices_sort_first() {
+        let devices = vec![
+            device(
+                "z",
+                "Zeta",
+                DeviceCategory::Mouse,
+                ConnectionState::Disconnected,
+                BatteryState::Unsupported,
+            ),
+            device(
+                "a",
+                "Alpha",
+                DeviceCategory::Mouse,
+                ConnectionState::Connected,
+                known(50),
+            ),
+        ];
+        let state = AppState::new(ThemeMode::Dark, Color32::WHITE, devices);
+        let visible = state.visible_devices();
+        assert_eq!(visible[0].name, "Alpha");
     }
 }

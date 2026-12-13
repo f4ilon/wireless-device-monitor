@@ -4,60 +4,69 @@ use eframe::egui::{self, Color32, RichText, Stroke};
 
 use crate::{
     core::{
-        battery::{BatteryReading, BatterySlot, BatteryState},
+        battery::{BatteryReading, BatterySlot, BatteryState, Confidence},
         connection::ConnectionState,
         device::{Device, DeviceCategory, Transport},
     },
-    ui::theme::Palette,
+    ui::{icons, theme::Palette},
 };
 
 /// Renders one device card.
-pub fn show(ui: &mut egui::Ui, device: &Device, colors: &Palette) {
-    egui::Frame::new()
+pub fn show(ui: &mut egui::Ui, device: &Device, receiver: Option<&Device>, colors: &Palette) {
+    let frame = egui::Frame::new()
         .fill(colors.card)
         .stroke(Stroke::new(1.0, colors.border))
-        .corner_radius(8)
-        .inner_margin(16)
+        .corner_radius(10)
+        .inner_margin(14)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(device.display_name())
-                            .size(16.0)
-                            .strong()
-                            .color(colors.text),
-                    );
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(subtitle(device))
-                            .size(12.0)
-                            .color(colors.muted),
-                    );
-                });
+                icon_tile(ui, device.category, colors);
+                ui.add_space(2.0);
+                let text_width = (ui.available_width() - 148.0).max(60.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(text_width, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(device.display_name())
+                                    .size(16.0)
+                                    .strong()
+                                    .color(colors.text),
+                            )
+                            .truncate(),
+                        );
+                        ui.add_space(1.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(subtitle(device))
+                                    .size(12.0)
+                                    .color(colors.muted),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    battery_summary(ui, device, colors);
-                });
+                ui.allocate_ui_with_layout(
+                    egui::vec2(140.0, 0.0),
+                    egui::Layout::top_down(egui::Align::Max),
+                    |ui| battery_block(ui, device, colors),
+                );
             });
 
-            if let BatteryState::Known {
-                primary,
-                slots,
-                is_stale,
-            } = &device.battery
-            {
-                let details = battery_details(primary, slots, *is_stale);
-                if !details.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(details).size(12.0).color(colors.muted));
-                }
+            if let BatteryState::Known { slots, .. } = &device.battery {
+                slot_row(ui, slots, colors);
             }
 
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let (label, color) = connection_style(device.connection, colors);
                 badge(ui, label, color);
+                if let Some(receiver) = receiver {
+                    badge(ui, receiver.display_name(), colors.accent);
+                }
                 ui.label(
                     RichText::new(last_seen(device.last_seen))
                         .size(11.0)
@@ -65,32 +74,112 @@ pub fn show(ui: &mut egui::Ui, device: &Device, colors: &Palette) {
                 );
             });
         });
+
+    frame.response.on_hover_text(tooltip(device, receiver));
 }
 
-fn battery_summary(ui: &mut egui::Ui, device: &Device, colors: &Palette) {
+fn icon_tile(ui: &mut egui::Ui, category: DeviceCategory, colors: &Palette) {
+    egui::Frame::new()
+        .fill(colors.accent.gamma_multiply(0.12))
+        .stroke(Stroke::new(1.0, colors.accent.gamma_multiply(0.25)))
+        .corner_radius(9)
+        .inner_margin(8)
+        .show(ui, |ui| {
+            icons::show(ui, category, colors.accent, 24.0);
+        });
+}
+
+fn battery_block(ui: &mut egui::Ui, device: &Device, colors: &Palette) {
+    ui.vertical(|ui| {
+        ui.with_layout(
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| match &device.battery {
+                BatteryState::Known {
+                    primary, is_stale, ..
+                } => {
+                    let percent = primary.percent();
+                    let stale = *is_stale || device.connection == ConnectionState::Disconnected;
+                    let color = battery_color(percent, stale, colors);
+                    ui.label(
+                        RichText::new(format!("{percent}%"))
+                            .size(24.0)
+                            .strong()
+                            .color(color),
+                    );
+                    icons::battery(
+                        ui,
+                        Some(percent),
+                        primary.charging() == Some(true),
+                        color,
+                        colors.track,
+                        colors.border,
+                    );
+                }
+                BatteryState::Unsupported => {
+                    ui.label(RichText::new("Нет данных").size(13.0).color(colors.muted));
+                    icons::battery(ui, None, false, colors.muted, colors.track, colors.border);
+                }
+                BatteryState::Unknown => {
+                    ui.label(RichText::new("—").size(24.0).color(colors.muted));
+                    icons::battery(ui, None, false, colors.muted, colors.track, colors.border);
+                }
+            },
+        );
+
+        let note = battery_note(device);
+        if !note.is_empty() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(note).size(11.0).color(colors.muted)).truncate(),
+                );
+            });
+        }
+    });
+}
+
+fn battery_note(device: &Device) -> String {
+    let mut notes = Vec::new();
     match &device.battery {
         BatteryState::Known {
             primary, is_stale, ..
         } => {
-            let color = battery_color(primary.percent(), *is_stale, colors);
-            ui.label(
-                RichText::new(format!("{}%", primary.percent()))
-                    .size(26.0)
-                    .strong()
-                    .color(color),
-            );
+            if primary.charging() == Some(true) {
+                notes.push("зарядка");
+            }
+            if device.connection == ConnectionState::Sleeping {
+                notes.push("в режиме сна");
+            }
+            if *is_stale {
+                notes.push("последнее значение");
+            }
         }
-        BatteryState::Unsupported => {
-            ui.label(
-                RichText::new("Нет данных о заряде")
-                    .size(12.0)
-                    .color(colors.muted),
-            );
-        }
-        BatteryState::Unknown => {
-            ui.label(RichText::new("—").size(26.0).color(colors.muted));
-        }
+        BatteryState::Unsupported => notes.push("устройство не отдаёт заряд"),
+        BatteryState::Unknown => notes.push("ещё не опрашивалось"),
     }
+    notes.join(" · ")
+}
+
+fn slot_row(
+    ui: &mut egui::Ui,
+    slots: &std::collections::BTreeMap<BatterySlot, BatteryReading>,
+    colors: &Palette,
+) {
+    if slots.len() <= 1 {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        for (slot, reading) in slots {
+            if *slot == BatterySlot::Main {
+                continue;
+            }
+            badge(
+                ui,
+                &format!("{} {}%", slot_label(*slot), reading.percent()),
+                colors.accent,
+            );
+        }
+    });
 }
 
 fn battery_color(percent: u8, is_stale: bool, colors: &Palette) -> Color32 {
@@ -98,33 +187,12 @@ fn battery_color(percent: u8, is_stale: bool, colors: &Palette) -> Color32 {
         return colors.muted;
     }
     if percent <= 20 {
-        Color32::from_rgb(220, 80, 80)
+        colors.danger
     } else if percent <= 40 {
-        Color32::from_rgb(230, 170, 70)
+        colors.warning
     } else {
-        Color32::from_rgb(90, 190, 110)
+        colors.success
     }
-}
-
-fn battery_details(
-    primary: &BatteryReading,
-    slots: &std::collections::BTreeMap<BatterySlot, BatteryReading>,
-    is_stale: bool,
-) -> String {
-    let mut details = Vec::new();
-    if primary.charging() == Some(true) {
-        details.push("зарядка".to_owned());
-    }
-    if is_stale {
-        details.push("данные устарели".to_owned());
-    }
-    for (slot, reading) in slots {
-        if *slot == BatterySlot::Main {
-            continue;
-        }
-        details.push(format!("{} {}%", slot_label(*slot), reading.percent()));
-    }
-    details.join(" · ")
 }
 
 fn slot_label(slot: BatterySlot) -> &'static str {
@@ -155,10 +223,41 @@ fn subtitle(device: &Device) -> String {
     parts.join(" · ")
 }
 
+fn tooltip(device: &Device, receiver: Option<&Device>) -> String {
+    let mut lines = vec![device.display_name().to_owned()];
+    let sources: Vec<&str> = device
+        .sources
+        .iter()
+        .map(|source| source.as_str())
+        .collect();
+    if !sources.is_empty() {
+        lines.push(format!("Источник: {}", sources.join(", ")));
+    }
+    if let BatteryState::Known { primary, .. } = &device.battery {
+        lines.push(format!(
+            "Уверенность: {}",
+            confidence_label(primary.confidence())
+        ));
+    }
+    if let Some(receiver) = receiver {
+        lines.push(format!("Приёмник: {}", receiver.display_name()));
+    }
+    lines.push(last_seen(device.last_seen));
+    lines.join("\n")
+}
+
+fn confidence_label(confidence: Confidence) -> &'static str {
+    match confidence {
+        Confidence::High => "высокая",
+        Confidence::Medium => "средняя",
+        Confidence::Low => "низкая",
+    }
+}
+
 fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
     egui::Frame::new()
-        .fill(color.gamma_multiply(0.18))
-        .stroke(Stroke::new(1.0, color.gamma_multiply(0.6)))
+        .fill(color.gamma_multiply(0.16))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.5)))
         .corner_radius(6)
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
@@ -168,10 +267,10 @@ fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
 
 fn connection_style(state: ConnectionState, colors: &Palette) -> (&'static str, Color32) {
     match state {
-        ConnectionState::Connected => ("Подключено", Color32::from_rgb(90, 190, 110)),
-        ConnectionState::Sleeping => ("Спит", Color32::from_rgb(230, 170, 70)),
+        ConnectionState::Connected => ("Подключено", colors.success),
+        ConnectionState::Sleeping => ("Спит", colors.warning),
         ConnectionState::Paired => ("Сопряжено", colors.accent),
-        ConnectionState::Disconnected => ("Отключено", Color32::from_rgb(200, 100, 100)),
+        ConnectionState::Disconnected => ("Отключено", colors.danger),
         ConnectionState::Unknown => ("Неизвестно", colors.muted),
     }
 }
@@ -229,5 +328,11 @@ mod tests {
     fn category_labels_are_russian() {
         assert_eq!(category_label(DeviceCategory::Mouse), "Мышь");
         assert_eq!(category_label(DeviceCategory::Receiver), "Приёмник");
+    }
+
+    #[test]
+    fn confidence_labels_are_readable() {
+        assert_eq!(confidence_label(Confidence::High), "высокая");
+        assert_eq!(confidence_label(Confidence::Low), "низкая");
     }
 }
