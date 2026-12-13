@@ -51,11 +51,39 @@ pub enum UiCommand {
         device_id: DeviceId,
         hidden: bool,
     },
+    Merge {
+        from: DeviceId,
+        into: DeviceId,
+    },
+    Unmerge {
+        alias_id: i64,
+    },
+    RequestAliases {
+        device_id: DeviceId,
+    },
+}
+
+/// One persistent hardware alias shown in the unmerge dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AliasInfo {
+    pub id: i64,
+    pub key_type: String,
+    pub key_value: String,
+    pub transport: crate::core::device::Transport,
+    pub is_manual_override: bool,
+}
+
+/// Reply to [`UiCommand::RequestAliases`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AliasResponse {
+    pub device_id: DeviceId,
+    pub aliases: Vec<AliasInfo>,
 }
 
 /// Receiver for immutable device snapshots consumed by the UI.
 pub struct DiscoveryHandle {
     snapshots: Receiver<Arc<Vec<Device>>>,
+    aliases: Receiver<AliasResponse>,
     commands: Sender<UiCommand>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -66,6 +94,12 @@ impl DiscoveryHandle {
     #[must_use]
     pub fn try_recv(&self) -> Option<Arc<Vec<Device>>> {
         self.snapshots.try_recv().ok()
+    }
+
+    /// Returns an alias list if one arrived since the last call.
+    #[must_use]
+    pub fn try_recv_aliases(&self) -> Option<AliasResponse> {
+        self.aliases.try_recv().ok()
     }
 
     /// Renames a device; an empty name restores the system name.
@@ -100,6 +134,45 @@ impl DiscoveryHandle {
         self.commands.send(UiCommand::SetHidden {
             device_id: device_id.clone(),
             hidden,
+        })
+    }
+
+    /// Merges `from` into `into`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the discovery thread has stopped.
+    pub fn merge(
+        &self,
+        from: &DeviceId,
+        into: &DeviceId,
+    ) -> Result<(), std::sync::mpsc::SendError<UiCommand>> {
+        self.commands.send(UiCommand::Merge {
+            from: from.clone(),
+            into: into.clone(),
+        })
+    }
+
+    /// Splits one hardware alias into a new device.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the discovery thread has stopped.
+    pub fn unmerge(&self, alias_id: i64) -> Result<(), std::sync::mpsc::SendError<UiCommand>> {
+        self.commands.send(UiCommand::Unmerge { alias_id })
+    }
+
+    /// Asks the discovery thread for the aliases of a device.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the discovery thread has stopped.
+    pub fn request_aliases(
+        &self,
+        device_id: &DeviceId,
+    ) -> Result<(), std::sync::mpsc::SendError<UiCommand>> {
+        self.commands.send(UiCommand::RequestAliases {
+            device_id: device_id.clone(),
         })
     }
 }
@@ -172,6 +245,7 @@ fn spawn_with_options(
 ) -> Result<DiscoveryHandle, DiscoveryError> {
     let (publisher, snapshots) = mpsc::channel();
     let (command_tx, command_rx) = mpsc::channel();
+    let (alias_tx, alias_rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
 
@@ -188,12 +262,14 @@ fn spawn_with_options(
                 monitor,
                 control,
                 command_rx,
+                alias_tx,
             );
             service.run(&stop_thread);
         })?;
 
     Ok(DiscoveryHandle {
         snapshots,
+        aliases: alias_rx,
         commands: command_tx,
         stop,
         thread: Some(thread),
@@ -211,6 +287,7 @@ struct DiscoveryService {
     disconnect_debounce: Duration,
     control: Receiver<SystemEvent>,
     commands: Receiver<UiCommand>,
+    alias_tx: Sender<AliasResponse>,
     _monitor: Option<SystemEventMonitor>,
     suspended: bool,
     stabilize_until: Instant,
@@ -234,6 +311,7 @@ impl DiscoveryService {
         monitor: Option<SystemEventMonitor>,
         control: Receiver<SystemEvent>,
         commands: Receiver<UiCommand>,
+        alias_tx: Sender<AliasResponse>,
     ) -> Self {
         let mut manager = crate::core::provider_manager::ProviderManager::new(poll_interval);
         for provider in providers {
@@ -260,6 +338,7 @@ impl DiscoveryService {
             disconnect_debounce,
             control,
             commands,
+            alias_tx,
             _monitor: monitor,
             suspended: false,
             stabilize_until: Instant::now(),
@@ -740,7 +819,65 @@ impl DiscoveryService {
                     let _ = writer.set_hidden(&device_id, hidden);
                 }
             }
+            UiCommand::Merge { from, into } => {
+                if from == into {
+                    return;
+                }
+                let merged = self
+                    .storage
+                    .handle()
+                    .is_some_and(|writer| writer.merge_devices(&from, &into).is_ok());
+                if !merged {
+                    return;
+                }
+                for mapped in self.endpoints.values_mut() {
+                    if *mapped == from {
+                        *mapped = into.clone();
+                    }
+                }
+                self.reload_devices();
+            }
+            UiCommand::Unmerge { alias_id } => {
+                let unmerged = self
+                    .storage
+                    .handle()
+                    .and_then(|writer| writer.unmerge_alias(alias_id).ok())
+                    .flatten();
+                if unmerged.is_some() {
+                    self.reload_devices();
+                    self.manager.enumerate();
+                }
+            }
+            UiCommand::RequestAliases { device_id } => {
+                let aliases = self
+                    .storage
+                    .aliases(&device_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|row| AliasInfo {
+                        id: row.id,
+                        key_type: row.key_type,
+                        key_value: row.key_value,
+                        transport: row.transport,
+                        is_manual_override: row.is_manual_override,
+                    })
+                    .collect();
+                let _ = self.alias_tx.send(AliasResponse { device_id, aliases });
+            }
         }
+    }
+
+    fn reload_devices(&mut self) {
+        match load_initial_devices(&self.storage) {
+            Ok(devices) => {
+                self.devices = devices
+                    .into_iter()
+                    .map(|device| (device.id.clone(), device))
+                    .collect();
+            }
+            Err(error) => warn!(%error, "failed to reload devices after merge"),
+        }
+        self.dirty = true;
     }
 
     /// Marks persisted devices that no provider has reported as disconnected.
@@ -1060,6 +1197,7 @@ mod tests {
             None,
             mpsc::channel().1,
             mpsc::channel().1,
+            mpsc::channel().0,
         );
 
         let device_id = DeviceId::new("test-device");
@@ -1122,6 +1260,7 @@ mod tests {
             None,
             control_rx,
             mpsc::channel().1,
+            mpsc::channel().0,
         );
 
         let device_id = DeviceId::new("test-device");
@@ -1180,6 +1319,7 @@ mod tests {
             None,
             mpsc::channel().1,
             mpsc::channel().1,
+            mpsc::channel().0,
         );
 
         let device_id = DeviceId::new("test-device");
@@ -1216,6 +1356,7 @@ mod tests {
             None,
             mpsc::channel().1,
             mpsc::channel().1,
+            mpsc::channel().0,
         );
 
         let device_id = DeviceId::new("test-device");
@@ -1263,6 +1404,7 @@ mod tests {
             None,
             mpsc::channel().1,
             mpsc::channel().1,
+            mpsc::channel().0,
         );
 
         let device_id = DeviceId::new("test-device");
@@ -1320,6 +1462,7 @@ mod tests {
             None,
             mpsc::channel().1,
             mpsc::channel().1,
+            mpsc::channel().0,
         );
 
         let device_id = DeviceId::new("test-device");
@@ -1356,6 +1499,7 @@ mod tests {
             None,
             mpsc::channel().1,
             mpsc::channel().1,
+            mpsc::channel().0,
         );
 
         let device_id = DeviceId::new("test-device");
@@ -1381,6 +1525,45 @@ mod tests {
     }
 
     #[test]
+    fn answers_alias_requests_for_a_device() {
+        let (_directory, storage) = temporary_storage();
+        let device_id = storage
+            .handle()
+            .expect("writer")
+            .resolve_identity(
+                &DeviceProfile::new("Test mouse", DeviceCategory::Mouse),
+                &[HardwareKey::WindowsContainerId("container".into())],
+            )
+            .expect("identity");
+        storage.handle().expect("writer").flush().expect("flush");
+
+        let (alias_tx, alias_rx) = mpsc::channel();
+        let (publisher, _snapshots) = mpsc::channel();
+        let mut service = DiscoveryService::new(
+            storage,
+            Vec::new(),
+            Duration::from_secs(60),
+            Vec::new(),
+            publisher,
+            Duration::from_millis(10),
+            None,
+            mpsc::channel().1,
+            mpsc::channel().1,
+            alias_tx,
+        );
+
+        service.apply_ui_command(UiCommand::RequestAliases {
+            device_id: device_id.clone(),
+        });
+        let response = alias_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("alias response");
+        assert_eq!(response.device_id, device_id);
+        assert_eq!(response.aliases.len(), 1);
+        assert_eq!(response.aliases[0].key_type, "container_id");
+    }
+
+    #[test]
     fn links_receiver_children_to_their_dongle() {
         let (_directory, storage) = temporary_storage();
         let (publisher, _snapshots) = mpsc::channel();
@@ -1394,6 +1577,7 @@ mod tests {
             None,
             mpsc::channel().1,
             mpsc::channel().1,
+            mpsc::channel().0,
         );
 
         let receiver_key = EndpointKey::new("hid", "receiver-1");

@@ -16,6 +16,8 @@ use crate::{
 pub enum CardAction {
     Rename,
     SetHidden(bool),
+    Merge,
+    Unmerge,
 }
 
 /// Renders one device card and returns the requested action.
@@ -103,6 +105,20 @@ pub fn show(
                         .clicked()
                     {
                         action = Some(CardAction::Rename);
+                    }
+                    if ui
+                        .small_button("Слить")
+                        .on_hover_text("Объединить с другим устройством")
+                        .clicked()
+                    {
+                        action = Some(CardAction::Merge);
+                    }
+                    if ui
+                        .small_button("Отделить")
+                        .on_hover_text("Разделить аппаратные ключи устройства")
+                        .clicked()
+                    {
+                        action = Some(CardAction::Unmerge);
                     }
                 });
             });
@@ -375,6 +391,7 @@ mod tests {
         let colors = crate::ui::theme::palette(
             crate::platform::ThemeMode::Dark,
             Color32::from_rgb(0, 120, 215),
+            false,
         );
         assert_eq!(battery_color(15, false, 20, &colors), colors.danger);
         assert_eq!(battery_color(25, false, 20, &colors), colors.warning);

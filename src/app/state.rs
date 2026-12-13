@@ -60,6 +60,7 @@ pub struct AppState {
     pub theme: ThemeMode,
     pub theme_preference: ThemePreference,
     pub accent: Color32,
+    pub high_contrast: bool,
     pub filter: DeviceFilter,
     pub page: Page,
     pub low_battery_threshold: u8,
@@ -75,6 +76,7 @@ impl AppState {
         theme: ThemeMode,
         theme_preference: ThemePreference,
         accent: Color32,
+        high_contrast: bool,
         low_battery_threshold: u8,
         devices: Vec<Device>,
     ) -> Self {
@@ -83,6 +85,7 @@ impl AppState {
             theme,
             theme_preference,
             accent,
+            high_contrast,
             filter: DeviceFilter::default(),
             page: Page::default(),
             low_battery_threshold,
@@ -231,6 +234,7 @@ mod tests {
             ThemeMode::Dark,
             ThemePreference::System,
             Color32::WHITE,
+            false,
             20,
             devices,
         )

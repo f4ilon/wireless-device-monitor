@@ -20,7 +20,7 @@ pub enum UiAction {
 
 /// Renders the main dashboard and returns the actions the user requested.
 pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Vec<UiAction> {
-    let colors = palette(state.theme, state.accent);
+    let colors = palette(state.theme, state.accent, state.high_contrast);
     let width = ui.available_width();
     let mut actions = Vec::new();
 

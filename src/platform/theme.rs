@@ -3,6 +3,12 @@ use std::ffi::c_void;
 use windows::Win32::{
     Foundation::ERROR_SUCCESS,
     System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
+    UI::{
+        Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+        WindowsAndMessaging::{
+            SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+        },
+    },
 };
 /// Application color theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +83,24 @@ pub const fn argb_to_rgb(value: u32) -> Option<[u8; 3]> {
     } else {
         Some([red, green, blue])
     }
+}
+
+/// Returns true when Windows high contrast mode is enabled.
+#[must_use]
+pub fn high_contrast() -> bool {
+    let mut settings = HIGHCONTRASTW {
+        cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            settings.cbSize,
+            Some(std::ptr::from_mut(&mut settings).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    result.is_ok() && settings.dwFlags.contains(HCF_HIGHCONTRASTON)
 }
 
 #[cfg(test)]
