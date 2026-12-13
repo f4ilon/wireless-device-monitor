@@ -580,6 +580,8 @@ mod tests {
         let ble = writer
             .resolve_identity(&profile(), &[HardwareKey::WindowsContainerId("ble".into())])
             .expect("ble");
+        // `first_seen_at` has millisecond resolution; keep the ordering stable.
+        std::thread::sleep(std::time::Duration::from_millis(2));
         let dongle = writer
             .resolve_identity(
                 &profile(),

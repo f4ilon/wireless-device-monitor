@@ -77,6 +77,7 @@ impl ProviderWorker for BleProvider {
                     let _ = trigger_tx.send(());
                 }
                 ProviderCommand::Refresh(_) => {}
+                ProviderCommand::Suspend => {}
                 ProviderCommand::Shutdown => break,
             }
         }

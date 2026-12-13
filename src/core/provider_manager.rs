@@ -109,8 +109,22 @@ impl ProviderManager {
 
     /// Asks every provider to enumerate its endpoints.
     pub fn enumerate(&self) {
+        self.broadcast(ProviderCommand::Enumerate);
+    }
+
+    /// Pauses provider polling before the OS suspends.
+    pub fn suspend(&self) {
+        self.broadcast(ProviderCommand::Suspend);
+    }
+
+    /// Resumes providers after the OS wakes up.
+    pub fn resume(&self) {
+        self.broadcast(ProviderCommand::SystemResume);
+    }
+
+    fn broadcast(&self, command: ProviderCommand) {
         for handle in self.workers.values() {
-            let _ = handle.commands.send(ProviderCommand::Enumerate);
+            let _ = handle.commands.send(command.clone());
         }
     }
 
@@ -339,6 +353,7 @@ mod tests {
                     ProviderCommand::Refresh(_) => {
                         self.refreshes.fetch_add(1, Ordering::SeqCst);
                     }
+                    ProviderCommand::Suspend => {}
                     ProviderCommand::SystemResume | ProviderCommand::Shutdown => break,
                 }
             }

@@ -1,4 +1,5 @@
 pub mod single_instance;
+pub mod system_events;
 pub mod theme;
 
 pub use theme::{ThemeMode, system_theme};

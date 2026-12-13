@@ -80,6 +80,8 @@ pub enum ProviderCommand {
     Enumerate,
     /// Re-read one endpoint (battery status only).
     Refresh(EndpointKey),
+    /// The OS is suspending; pause polling and background scans.
+    Suspend,
     /// The OS resumed from sleep; restart timers and re-enumerate.
     SystemResume,
     /// Stop the worker and release handles.

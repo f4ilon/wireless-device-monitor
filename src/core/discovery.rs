@@ -21,6 +21,7 @@ use crate::{
         device::{Device, DeviceCategory, DeviceId, Transport},
         identity::{DeviceProfile, EndpointKey},
     },
+    platform::system_events::{SystemEvent, SystemEventMonitor},
     providers::{EndpointSnapshot, ProviderEvent, ProviderWorker},
     storage::{Storage, StorageCommand, StorageError, repository},
 };
@@ -72,7 +73,8 @@ pub fn spawn(
     initial: Vec<Device>,
     poll_interval: Duration,
 ) -> Result<DiscoveryHandle, DiscoveryError> {
-    spawn_with_providers(
+    let (monitor, control) = SystemEventMonitor::subscribe();
+    spawn_with_options(
         storage,
         initial,
         poll_interval,
@@ -81,6 +83,9 @@ pub fn spawn(
             Box::new(crate::providers::hid::HidProvider),
             Box::new(crate::providers::ble::BleProvider),
         ],
+        DISCONNECT_DEBOUNCE,
+        Some(monitor),
+        control,
     )
 }
 
@@ -101,6 +106,8 @@ pub fn spawn_with_providers(
         poll_interval,
         providers,
         DISCONNECT_DEBOUNCE,
+        None,
+        mpsc::channel().1,
     )
 }
 
@@ -110,6 +117,8 @@ fn spawn_with_options(
     poll_interval: Duration,
     providers: Vec<Box<dyn ProviderWorker>>,
     disconnect_debounce: Duration,
+    monitor: Option<SystemEventMonitor>,
+    control: Receiver<SystemEvent>,
 ) -> Result<DiscoveryHandle, DiscoveryError> {
     let (publisher, snapshots) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
@@ -125,6 +134,8 @@ fn spawn_with_options(
                 providers,
                 publisher,
                 disconnect_debounce,
+                monitor,
+                control,
             );
             service.run(&stop_thread);
         })?;
@@ -144,6 +155,11 @@ struct DiscoveryService {
     endpoint_states: HashMap<EndpointKey, ConnectionState>,
     pending_removals: HashMap<EndpointKey, Instant>,
     disconnect_debounce: Duration,
+    control: Receiver<SystemEvent>,
+    _monitor: Option<SystemEventMonitor>,
+    suspended: bool,
+    stabilize_until: Instant,
+    enumerate_at: Option<Instant>,
     publisher: Sender<Arc<Vec<Device>>>,
     dirty: bool,
     reconcile_at: Instant,
@@ -151,6 +167,7 @@ struct DiscoveryService {
 }
 
 impl DiscoveryService {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         storage: Storage,
         initial: Vec<Device>,
@@ -158,6 +175,8 @@ impl DiscoveryService {
         providers: Vec<Box<dyn ProviderWorker>>,
         publisher: Sender<Arc<Vec<Device>>>,
         disconnect_debounce: Duration,
+        monitor: Option<SystemEventMonitor>,
+        control: Receiver<SystemEvent>,
     ) -> Self {
         let mut manager = crate::core::provider_manager::ProviderManager::new(poll_interval);
         for provider in providers {
@@ -181,6 +200,11 @@ impl DiscoveryService {
             endpoint_states: HashMap::new(),
             pending_removals: HashMap::new(),
             disconnect_debounce,
+            control,
+            _monitor: monitor,
+            suspended: false,
+            stabilize_until: Instant::now(),
+            enumerate_at: None,
             publisher,
             dirty: false,
             reconcile_at: Instant::now() + Duration::from_secs(5),
@@ -194,19 +218,58 @@ impl DiscoveryService {
         }
 
         while !stop.load(Ordering::Relaxed) {
+            while let Ok(event) = self.control.try_recv() {
+                self.handle_system_event(event);
+            }
+            if let Some(at) = self.enumerate_at
+                && Instant::now() >= at
+            {
+                self.manager.enumerate();
+                self.enumerate_at = None;
+            }
+
             let events = self.manager.tick();
             for event in events {
                 self.handle_event(event);
             }
-            self.flush_removals(Instant::now());
-            if !self.reconciled && Instant::now() >= self.reconcile_at {
-                self.reconcile_missing();
-                self.reconciled = true;
+            let now = Instant::now();
+            if !self.suspended {
+                self.flush_removals(now);
+                if !self.reconciled && now >= self.reconcile_at {
+                    self.reconcile_missing();
+                    self.reconciled = true;
+                }
             }
             if self.dirty && !self.publish() {
                 break;
             }
             thread::sleep(TICK_INTERVAL);
+        }
+    }
+
+    fn handle_system_event(&mut self, event: SystemEvent) {
+        match event {
+            SystemEvent::Suspended => {
+                if !self.suspended {
+                    self.suspended = true;
+                    self.manager.suspend();
+                    info!("system suspend: polling paused");
+                }
+            }
+            SystemEvent::Resumed => {
+                self.suspended = false;
+                self.manager.resume();
+                let now = Instant::now();
+                self.stabilize_until = now + Duration::from_secs(5);
+                self.reconcile_at = now + Duration::from_secs(5);
+                self.reconciled = false;
+                info!("system resume: five-second stabilization window started");
+            }
+            SystemEvent::DevicesChanged => {
+                if !self.suspended {
+                    self.enumerate_at = Some(Instant::now() + Duration::from_millis(300));
+                }
+            }
         }
     }
 
@@ -476,6 +539,9 @@ impl DiscoveryService {
     }
 
     fn flush_removals(&mut self, now: Instant) {
+        if now < self.stabilize_until {
+            return;
+        }
         let expired: Vec<EndpointKey> = self
             .pending_removals
             .iter()
@@ -681,6 +747,7 @@ mod tests {
                         });
                     }
                     ProviderCommand::Refresh(_) => {}
+                    ProviderCommand::Suspend => {}
                     ProviderCommand::SystemResume | ProviderCommand::Shutdown => break,
                 }
             }
@@ -777,6 +844,8 @@ mod tests {
             Vec::new(),
             publisher,
             Duration::from_millis(100),
+            None,
+            mpsc::channel().1,
         );
 
         let device_id = DeviceId::new("test-device");
@@ -824,6 +893,63 @@ mod tests {
     }
 
     #[test]
+    fn resume_grace_defers_endpoint_removal() {
+        let (_directory, storage) = temporary_storage();
+        let (publisher, _snapshots) = mpsc::channel();
+        let (_control_tx, control_rx) = mpsc::channel();
+        let mut service = DiscoveryService::new(
+            storage,
+            Vec::new(),
+            Duration::from_secs(60),
+            Vec::new(),
+            publisher,
+            Duration::from_millis(40),
+            None,
+            control_rx,
+        );
+
+        let device_id = DeviceId::new("test-device");
+        let endpoint = EndpointKey::new("ble", "endpoint-1");
+        service.devices.insert(
+            device_id.clone(),
+            Device {
+                id: device_id.clone(),
+                name: "Test mouse".into(),
+                custom_name: None,
+                vendor: None,
+                model: None,
+                category: DeviceCategory::Mouse,
+                active_transport: Transport::Ble,
+                known_transports: vec![Transport::Ble],
+                parent_receiver: None,
+                connection: ConnectionState::Connected,
+                battery: BatteryState::Unknown,
+                last_seen: SystemTime::now(),
+                sources: vec![ProviderId::new("fake")],
+            },
+        );
+        service
+            .endpoints
+            .insert(endpoint.clone(), device_id.clone());
+        service
+            .endpoint_states
+            .insert(endpoint.clone(), ConnectionState::Connected);
+
+        service.handle_system_event(SystemEvent::Resumed);
+        service.schedule_removal(&endpoint);
+
+        service.flush_removals(Instant::now() + Duration::from_millis(100));
+        assert!(service.endpoints.contains_key(&endpoint));
+
+        service.flush_removals(Instant::now() + Duration::from_secs(6));
+        assert!(!service.endpoints.contains_key(&endpoint));
+        assert_eq!(
+            service.devices[&device_id].connection,
+            ConnectionState::Disconnected
+        );
+    }
+
+    #[test]
     fn connection_is_the_strongest_endpoint_state() {
         let (_directory, storage) = temporary_storage();
         let (publisher, _snapshots) = mpsc::channel();
@@ -834,6 +960,8 @@ mod tests {
             Vec::new(),
             publisher,
             Duration::from_secs(2),
+            None,
+            mpsc::channel().1,
         );
 
         let device_id = DeviceId::new("test-device");
