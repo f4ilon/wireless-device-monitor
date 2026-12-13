@@ -107,7 +107,7 @@
 - [x] `docs/providers/others.md`: Sinowealth `0x83`, MCHOSE, VAXEE, NZXT, Keychron, ATK V75X, Lofree, URX, Alienware, AM Infinity, JBL.
 - [x] Фикстуры с провенансом: `docs/providers/fixtures/` (полные кадры и явно помеченные префиксы).
 - [x] Топология: слоты Logitech, pair list ASUS OMNI, routed-target Corsair, link-проверки Compx/HyperX/SteelSeries.
-- [ ] PR: squash-merge в `main`, ветка удалена.
+- [x] PR #9: squash-merge в `main`, ветка удалена.
 
 ## В работе
 
