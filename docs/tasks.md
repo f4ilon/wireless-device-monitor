@@ -94,17 +94,32 @@
 - [x] Тесты: 82 unit-теста, 4 ignored (BLE/PnP/HID-железо).
 - [x] PR #8: squash-merge в `main`, ветка удалена.
 
+### Этап 5 — исследование протоколов 2.4 GHz
+
+- [x] `docs/providers/README.md`: индекс, семейства, матрица покрытия и общие правила.
+- [x] `docs/providers/logitech.md`: HID++ 2.0, слоты приёмника, `0x1004/0x1000/0x1001`, HID++ 1.0, G535/Centurion.
+- [x] `docs/providers/razer.md`: 90-байтный отчёт, CRC, `0x07/0x80/0x84`, transaction id, клавиатуры и PA-гарнитуры.
+- [x] `docs/providers/steelseries.md`: `0xD2/0x92`, `AA 01`, Arctis `B0`, сон и Bluetooth-fallback.
+- [x] `docs/providers/corsair.md`: bragi/slipstream, Dark Core/M75, Void/HS80/Virtuoso.
+- [x] `docs/providers/asus-rog.md`: `12 07`, Harpe II, OMNI pair list.
+- [x] `docs/providers/hyperx.md`: Pulsefire Haste 2 и протоколы Cloud-гарнитур.
+- [x] `docs/providers/compx.md`: 17-байтный Compx/Nordic, Pulsar/VXE/ATK/Hitscan/iRocks/Corsair Sabre.
+- [x] `docs/providers/others.md`: Sinowealth `0x83`, MCHOSE, VAXEE, NZXT, Keychron, ATK V75X, Lofree, URX, Alienware, AM Infinity, JBL.
+- [x] Фикстуры с провенансом: `docs/providers/fixtures/` (полные кадры и явно помеченные префиксы).
+- [x] Топология: слоты Logitech, pair list ASUS OMNI, routed-target Corsair, link-проверки Compx/HyperX/SteelSeries.
+- [x] PR #9: squash-merge в `main`, ветка удалена.
+
 ## В работе
 
 Нет активных задач.
 
 ## Следующая задача
 
-- [ ] Этап 5 — исследование протоколов 2.4 GHz и топологии ресиверов (см. ниже).
+- [ ] Этап 6 — интеграции производителей (см. ниже).
 
 ## Запланировано
 
-### Этап 5 — исследование 2.4 GHz протоколов
+### Этап 6 — интеграции производителей
 
 - [ ] `docs/providers/logitech.md` (Unifying, Bolt, Lightspeed).
 - [ ] `docs/providers/razer.md` (HyperSpeed, Bluetooth).

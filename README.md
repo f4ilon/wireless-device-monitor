@@ -6,9 +6,9 @@
 
 ## Статус
 
-Этап 4 — универсальный USB HID: стандартные battery pages через `HidP`, backoff при занятых устройствах, белый список `SafeQuery`. Топология слотов ресиверов ждёт исследования протоколов.
+Этап 5 — исследование 2.4 GHz: документированы Compx/Nordic, Logitech HID++ 2.0, Razer, SteelSeries, Corsair, ASUS ROG, HyperX и ещё ряд семейств (Sinowealth, MCHOSE, VAXEE, NZXT, Keychron, ATK, Lofree, URX, Alienware). Добавлены матрица покрытия и фикстуры.
 
-Следующий этап — исследование 2.4 GHz протоколов (Logitech, Razer, SteelSeries и др.).
+Следующий этап — интеграции производителей на основе этих протоколов.
 
 ## Данные приложения
 
