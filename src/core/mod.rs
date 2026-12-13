@@ -3,5 +3,6 @@
 pub mod battery;
 pub mod connection;
 pub mod device;
+pub mod discovery;
 pub mod identity;
 pub mod provider_manager;

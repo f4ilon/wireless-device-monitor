@@ -51,6 +51,15 @@ pub fn run() -> anyhow::Result<()> {
         "storage ready"
     );
 
+    let initial_devices =
+        core::discovery::load_initial_devices(&storage).context("failed to load devices")?;
+    let discovery = core::discovery::spawn(
+        storage,
+        initial_devices.clone(),
+        std::time::Duration::from_secs(config.poll_interval_secs),
+    )
+    .context("failed to start device discovery")?;
+
     let theme = platform::system_theme();
     tracing::info!(?theme, "system theme detected");
 
@@ -68,7 +77,11 @@ pub fn run() -> anyhow::Result<()> {
         options,
         Box::new(move |creation_context| {
             ui::theme::apply(&creation_context.egui_ctx, theme);
-            Ok(Box::new(app::WdmApp::new(theme)))
+            Ok(Box::new(app::WdmApp::new(
+                theme,
+                initial_devices,
+                discovery,
+            )))
         }),
     )
     .map_err(|error| anyhow::anyhow!("failed to run the application: {error}"))

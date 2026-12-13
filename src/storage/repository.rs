@@ -353,6 +353,41 @@ pub fn update_device_connection(
     Ok(())
 }
 
+/// Stores the canonical metadata shown in the UI.
+///
+/// # Errors
+///
+/// Returns a storage error when the update fails.
+#[allow(clippy::too_many_arguments)]
+pub fn update_device_metadata(
+    connection: &Connection,
+    device_id: &DeviceId,
+    canonical_name: &str,
+    vendor: Option<&str>,
+    model: Option<&str>,
+    category: DeviceCategory,
+    transport: Transport,
+) -> Result<(), StorageError> {
+    connection.execute(
+        "UPDATE devices
+         SET canonical_name = ?2,
+             vendor = ?3,
+             model = ?4,
+             category = ?5,
+             active_transport = ?6
+         WHERE id = ?1",
+        params![
+            device_id.as_str(),
+            canonical_name,
+            vendor,
+            model,
+            category.as_str(),
+            transport.as_str(),
+        ],
+    )?;
+    Ok(())
+}
+
 /// Stores a user-defined device name.
 ///
 /// # Errors

@@ -1,0 +1,686 @@
+//! Discovery coordinator: merges provider snapshots into logical devices.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime},
+};
+
+use thiserror::Error;
+use tracing::{debug, info, warn};
+
+use crate::{
+    core::{
+        battery::{BatteryReading, BatterySlot, BatteryState},
+        connection::ConnectionState,
+        device::{Device, DeviceCategory, DeviceId, Transport},
+        identity::{DeviceProfile, EndpointKey},
+    },
+    providers::{EndpointSnapshot, ProviderEvent, ProviderWorker},
+    storage::{Storage, StorageCommand, StorageError, repository},
+};
+
+const TICK_INTERVAL: Duration = Duration::from_millis(100);
+const STALE_AFTER_MS: i64 = 30 * 60 * 1000;
+
+/// Errors produced while starting discovery.
+#[derive(Debug, Error)]
+pub enum DiscoveryError {
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
+    #[error("failed to start discovery thread: {0}")]
+    Thread(#[from] std::io::Error),
+}
+
+/// Receiver for immutable device snapshots consumed by the UI.
+pub struct DiscoveryHandle {
+    snapshots: Receiver<Arc<Vec<Device>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DiscoveryHandle {
+    /// Returns the latest published snapshot if the UI is behind.
+    #[must_use]
+    pub fn try_recv(&self) -> Option<Arc<Vec<Device>>> {
+        self.snapshots.try_recv().ok()
+    }
+}
+
+impl Drop for DiscoveryHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Starts PnP and HID discovery in a background thread.
+///
+/// # Errors
+///
+/// Returns an error when the database cannot be read or the thread cannot start.
+pub fn spawn(
+    storage: Storage,
+    initial: Vec<Device>,
+    poll_interval: Duration,
+) -> Result<DiscoveryHandle, DiscoveryError> {
+    spawn_with_providers(
+        storage,
+        initial,
+        poll_interval,
+        vec![
+            Box::new(crate::providers::windows::WindowsPnpProvider),
+            Box::new(crate::providers::hid::HidProvider),
+        ],
+    )
+}
+
+/// Starts discovery with an explicit provider list (used by tests).
+///
+/// # Errors
+///
+/// Returns an error when the thread cannot start.
+pub fn spawn_with_providers(
+    storage: Storage,
+    initial: Vec<Device>,
+    poll_interval: Duration,
+    providers: Vec<Box<dyn ProviderWorker>>,
+) -> Result<DiscoveryHandle, DiscoveryError> {
+    let (publisher, snapshots) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+
+    let thread = thread::Builder::new()
+        .name("wdm-discovery".to_owned())
+        .spawn(move || {
+            let mut service =
+                DiscoveryService::new(storage, initial, poll_interval, providers, publisher);
+            service.run(&stop_thread);
+        })?;
+
+    Ok(DiscoveryHandle {
+        snapshots,
+        stop,
+        thread: Some(thread),
+    })
+}
+
+struct DiscoveryService {
+    manager: crate::core::provider_manager::ProviderManager,
+    storage: Storage,
+    devices: HashMap<DeviceId, Device>,
+    endpoints: HashMap<EndpointKey, DeviceId>,
+    publisher: Sender<Arc<Vec<Device>>>,
+    dirty: bool,
+    reconcile_at: Instant,
+    reconciled: bool,
+}
+
+impl DiscoveryService {
+    fn new(
+        storage: Storage,
+        initial: Vec<Device>,
+        poll_interval: Duration,
+        providers: Vec<Box<dyn ProviderWorker>>,
+        publisher: Sender<Arc<Vec<Device>>>,
+    ) -> Self {
+        let mut manager = crate::core::provider_manager::ProviderManager::new(poll_interval);
+        for provider in providers {
+            let name = provider.id();
+            if let Err(error) = manager.register(provider) {
+                warn!(provider = %name, %error, "failed to start discovery provider");
+            }
+        }
+        manager.enumerate();
+
+        let devices = initial
+            .into_iter()
+            .map(|device| (device.id.clone(), device))
+            .collect();
+
+        Self {
+            manager,
+            storage,
+            devices,
+            endpoints: HashMap::new(),
+            publisher,
+            dirty: false,
+            reconcile_at: Instant::now() + Duration::from_secs(5),
+            reconciled: false,
+        }
+    }
+
+    fn run(&mut self, stop: &AtomicBool) {
+        if !self.publish() {
+            return;
+        }
+
+        while !stop.load(Ordering::Relaxed) {
+            let events = self.manager.tick();
+            for event in events {
+                self.handle_event(event);
+            }
+            if !self.reconciled && Instant::now() >= self.reconcile_at {
+                self.reconcile_missing();
+                self.reconciled = true;
+            }
+            if self.dirty && !self.publish() {
+                break;
+            }
+            thread::sleep(TICK_INTERVAL);
+        }
+    }
+
+    fn publish(&mut self) -> bool {
+        let mut devices: Vec<Device> = self.devices.values().cloned().collect();
+        devices.sort_by(|left, right| {
+            left.display_name()
+                .to_lowercase()
+                .cmp(&right.display_name().to_lowercase())
+        });
+        self.dirty = false;
+        self.publisher.send(Arc::new(devices)).is_ok()
+    }
+
+    fn handle_event(&mut self, event: ProviderEvent) {
+        match event {
+            ProviderEvent::EndpointsDiscovered {
+                provider,
+                snapshots,
+            } => {
+                let seen: HashSet<EndpointKey> = snapshots
+                    .iter()
+                    .map(|snapshot| snapshot.key.clone())
+                    .collect();
+                let stale: Vec<EndpointKey> = self
+                    .endpoints
+                    .keys()
+                    .filter(|endpoint| endpoint.provider == provider && !seen.contains(*endpoint))
+                    .cloned()
+                    .collect();
+                for endpoint in stale {
+                    self.remove_endpoint(&endpoint);
+                }
+                for snapshot in snapshots {
+                    self.apply_snapshot(snapshot);
+                }
+            }
+            ProviderEvent::EndpointUpdated(snapshot) => self.apply_snapshot(snapshot),
+            ProviderEvent::EndpointRemoved(endpoint) => self.remove_endpoint(&endpoint),
+            ProviderEvent::BatteryUpdated {
+                endpoint,
+                slot,
+                reading,
+            } => self.apply_battery(&endpoint, slot, reading),
+            ProviderEvent::ProviderDiagnostic { .. } => {}
+        }
+    }
+
+    fn apply_snapshot(&mut self, snapshot: EndpointSnapshot) {
+        if snapshot.hardware_keys.is_empty() {
+            debug!(endpoint = %snapshot.key.native_id, "skipping endpoint without hardware keys");
+            return;
+        }
+
+        let Some(writer) = self.storage.handle() else {
+            warn!("storage is read-only; discovery cannot persist devices");
+            return;
+        };
+
+        let provider = snapshot.key.provider.clone();
+        let profile = DeviceProfile {
+            canonical_name: snapshot.name.clone(),
+            vendor: snapshot.vendor.clone(),
+            model: snapshot.model.clone(),
+            category: snapshot.category,
+            transport: snapshot.transport,
+            provider: provider.clone(),
+        };
+
+        let device_id = match writer.resolve_identity(&profile, &snapshot.hardware_keys) {
+            Ok(device_id) => device_id,
+            Err(error) => {
+                warn!(%error, endpoint = %snapshot.key.native_id, "identity resolution failed");
+                return;
+            }
+        };
+        self.endpoints
+            .insert(snapshot.key.clone(), device_id.clone());
+
+        let now = SystemTime::now();
+        let mut metadata_changed = false;
+        let metadata = {
+            let device = self
+                .devices
+                .entry(device_id.clone())
+                .or_insert_with(|| Device {
+                    id: device_id.clone(),
+                    name: snapshot.name.clone(),
+                    custom_name: None,
+                    vendor: snapshot.vendor.clone(),
+                    model: snapshot.model.clone(),
+                    category: snapshot.category,
+                    active_transport: snapshot.transport,
+                    known_transports: transport_list(snapshot.transport),
+                    parent_receiver: None,
+                    connection: snapshot.connection,
+                    battery: BatteryState::Unknown,
+                    last_seen: now,
+                    sources: vec![provider.clone()],
+                });
+
+            if name_score(&snapshot.name) > name_score(&device.name) {
+                device.name.clone_from(&snapshot.name);
+                metadata_changed = true;
+            }
+            if device.vendor.is_none() && snapshot.vendor.is_some() {
+                device.vendor.clone_from(&snapshot.vendor);
+                metadata_changed = true;
+            }
+            if device.model.is_none() && snapshot.model.is_some() {
+                device.model.clone_from(&snapshot.model);
+                metadata_changed = true;
+            }
+            if device.category == DeviceCategory::Other
+                && snapshot.category != DeviceCategory::Other
+            {
+                device.category = snapshot.category;
+                metadata_changed = true;
+            }
+            if snapshot.connection.is_active()
+                && snapshot.transport != Transport::Unknown
+                && (device.active_transport == Transport::Unknown
+                    || snapshot.transport == Transport::UsbHid)
+                && device.active_transport != snapshot.transport
+            {
+                device.active_transport = snapshot.transport;
+                metadata_changed = true;
+            }
+            if snapshot.transport != Transport::Unknown
+                && !device.known_transports.contains(&snapshot.transport)
+            {
+                device.known_transports.push(snapshot.transport);
+            }
+
+            device.connection = device.connection.merge(snapshot.connection);
+            device.last_seen = now;
+            if !device.sources.contains(&provider) {
+                device.sources.push(provider.clone());
+            }
+
+            (
+                device.name.clone(),
+                device.vendor.clone(),
+                device.model.clone(),
+                device.category,
+                device.active_transport,
+            )
+        };
+
+        if metadata_changed {
+            let (name, vendor, model, category, transport) = metadata;
+            let _ = writer.update_device_metadata(
+                &device_id,
+                &name,
+                vendor.as_deref(),
+                model.as_deref(),
+                category,
+                transport,
+            );
+        }
+        let _ = writer.send(StorageCommand::TouchDevice {
+            device_id,
+            state: ConnectionState::Connected,
+            now: repository::unix_millis(now),
+        });
+        self.dirty = true;
+    }
+
+    fn apply_battery(
+        &mut self,
+        endpoint: &EndpointKey,
+        slot: BatterySlot,
+        reading: BatteryReading,
+    ) {
+        let Some(device_id) = self.endpoints.get(endpoint).cloned() else {
+            debug!(endpoint = %endpoint.native_id, "battery from unknown endpoint");
+            return;
+        };
+        let Some(device) = self.devices.get_mut(&device_id) else {
+            return;
+        };
+
+        let mut slots = match &device.battery {
+            BatteryState::Known { slots, .. } => slots.clone(),
+            BatteryState::Unsupported | BatteryState::Unknown => BTreeMap::new(),
+        };
+        slots.insert(slot, reading.clone());
+        let primary = slots
+            .get(&BatterySlot::Main)
+            .or_else(|| slots.values().min_by_key(|reading| reading.percent()))
+            .cloned()
+            .unwrap_or_else(|| reading.clone());
+        device.battery = BatteryState::Known {
+            primary,
+            slots,
+            is_stale: false,
+        };
+        device.last_seen = SystemTime::now();
+        device.connection = ConnectionState::Connected;
+        self.dirty = true;
+
+        if let Some(writer) = self.storage.handle() {
+            let row = repository::BatteryRow {
+                device_id,
+                slot,
+                percent: reading.percent(),
+                charging: reading.charging(),
+                confidence: reading.confidence(),
+                source: reading.source().clone(),
+                observed_at: repository::unix_millis(reading.observed_at()),
+            };
+            let _ = writer.record_battery(row);
+        }
+    }
+
+    fn remove_endpoint(&mut self, endpoint: &EndpointKey) {
+        let Some(device_id) = self.endpoints.remove(endpoint) else {
+            return;
+        };
+        if self.endpoints.values().any(|mapped| mapped == &device_id) {
+            return;
+        }
+        let Some(device) = self.devices.get_mut(&device_id) else {
+            return;
+        };
+
+        device.connection = ConnectionState::Disconnected;
+        device.last_seen = SystemTime::now();
+        self.dirty = true;
+
+        if let Some(writer) = self.storage.handle() {
+            let _ = writer.send(StorageCommand::TouchDevice {
+                device_id,
+                state: ConnectionState::Disconnected,
+                now: repository::unix_millis(device.last_seen),
+            });
+        }
+    }
+
+    /// Marks persisted devices that no provider has reported as disconnected.
+    fn reconcile_missing(&mut self) {
+        let missing: Vec<DeviceId> = self
+            .devices
+            .keys()
+            .filter(|device_id| !self.endpoints.values().any(|mapped| mapped == *device_id))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+
+        let now = SystemTime::now();
+        for device_id in missing {
+            let Some(device) = self.devices.get_mut(&device_id) else {
+                continue;
+            };
+            device.connection = ConnectionState::Disconnected;
+            device.last_seen = now;
+            if let Some(writer) = self.storage.handle() {
+                let _ = writer.send(StorageCommand::TouchDevice {
+                    device_id,
+                    state: ConnectionState::Disconnected,
+                    now: repository::unix_millis(now),
+                });
+            }
+        }
+        self.dirty = true;
+    }
+}
+
+fn transport_list(transport: Transport) -> Vec<Transport> {
+    if transport == Transport::Unknown {
+        Vec::new()
+    } else {
+        vec![transport]
+    }
+}
+
+fn name_score(name: &str) -> i32 {
+    let name = name.to_lowercase();
+    let mut score = i32::try_from(name.len()).unwrap_or(i32::MAX);
+    if name.contains("hid ")
+        || name.contains("usb input device")
+        || name.contains("hid-compliant")
+        || name.contains("generic")
+        || name.starts_with("hid ")
+    {
+        score -= 40;
+    }
+    score
+}
+
+/// Loads the last persisted devices and batteries for an instant cold start.
+///
+/// # Errors
+///
+/// Returns a storage error when the database cannot be read.
+pub fn load_initial_devices(storage: &Storage) -> Result<Vec<Device>, StorageError> {
+    let mut devices = Vec::new();
+    for row in storage.devices()? {
+        let battery = battery_state(storage, &row.id)?;
+        devices.push(Device {
+            id: row.id.clone(),
+            name: row.canonical_name.clone(),
+            custom_name: row.custom_name.clone(),
+            vendor: row.vendor.clone(),
+            model: row.model.clone(),
+            category: row.category,
+            active_transport: row.active_transport,
+            known_transports: transport_list(row.active_transport),
+            parent_receiver: row.parent_receiver_id.clone(),
+            connection: row.last_connection_state,
+            battery,
+            last_seen: repository::system_time(row.last_seen_at),
+            sources: Vec::new(),
+        });
+    }
+    devices.sort_by(|left, right| {
+        left.display_name()
+            .to_lowercase()
+            .cmp(&right.display_name().to_lowercase())
+    });
+    info!(count = devices.len(), "loaded persisted devices");
+    Ok(devices)
+}
+
+fn battery_state(storage: &Storage, device_id: &DeviceId) -> Result<BatteryState, StorageError> {
+    let rows = storage.battery(device_id)?;
+    if rows.is_empty() {
+        return Ok(BatteryState::Unknown);
+    }
+
+    let now = repository::unix_millis_now();
+    let mut slots = BTreeMap::new();
+    let mut stale = false;
+    for row in rows {
+        if now.saturating_sub(row.observed_at) > STALE_AFTER_MS {
+            stale = true;
+        }
+        if let Ok(reading) = BatteryReading::new(
+            row.percent,
+            row.charging,
+            repository::system_time(row.observed_at),
+            row.confidence,
+            row.source,
+        ) {
+            slots.insert(row.slot, reading);
+        }
+    }
+    if slots.is_empty() {
+        return Ok(BatteryState::Unknown);
+    }
+
+    let primary = slots
+        .get(&BatterySlot::Main)
+        .or_else(|| slots.values().min_by_key(|reading| reading.percent()))
+        .cloned()
+        .expect("slots are not empty");
+    Ok(BatteryState::Known {
+        primary,
+        slots,
+        is_stale: stale,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::UNIX_EPOCH;
+
+    use crate::{
+        core::{battery::Confidence, device::ProviderId, identity::HardwareKey},
+        providers::{Capabilities, ProviderCommand},
+        storage::{Storage, repository},
+    };
+
+    use super::*;
+
+    struct FakeProvider;
+
+    impl ProviderWorker for FakeProvider {
+        fn id(&self) -> ProviderId {
+            ProviderId::new("fake")
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        fn run(
+            self: Box<Self>,
+            commands: Receiver<ProviderCommand>,
+            events: Sender<ProviderEvent>,
+        ) {
+            while let Ok(command) = commands.recv() {
+                match command {
+                    ProviderCommand::Enumerate => {
+                        let mut snapshot = EndpointSnapshot::new(
+                            EndpointKey::new("fake", "mouse-1"),
+                            "Test mouse",
+                            DeviceCategory::Mouse,
+                            Transport::Ble,
+                        );
+                        snapshot.connection = ConnectionState::Connected;
+                        snapshot
+                            .add_keys([HardwareKey::WindowsContainerId("test-container".into())]);
+                        let _ = events.send(ProviderEvent::EndpointsDiscovered {
+                            provider: ProviderId::new("fake"),
+                            snapshots: vec![snapshot.clone()],
+                        });
+                        let reading = BatteryReading::new(
+                            64,
+                            Some(false),
+                            UNIX_EPOCH,
+                            Confidence::High,
+                            ProviderId::new("fake"),
+                        )
+                        .expect("reading");
+                        let _ = events.send(ProviderEvent::BatteryUpdated {
+                            endpoint: snapshot.key,
+                            slot: BatterySlot::Main,
+                            reading,
+                        });
+                    }
+                    ProviderCommand::Refresh(_) => {}
+                    ProviderCommand::SystemResume | ProviderCommand::Shutdown => break,
+                }
+            }
+        }
+    }
+
+    fn temporary_storage() -> (tempfile::TempDir, Storage) {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("wdm.db");
+        let storage = Storage::open(&path, 30).expect("storage");
+        (directory, storage)
+    }
+
+    fn wait_for_snapshot(handle: &DiscoveryHandle) -> Arc<Vec<Device>> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if let Some(snapshot) = handle.try_recv()
+                && !snapshot.is_empty()
+            {
+                return snapshot;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("discovery did not publish a snapshot");
+    }
+
+    #[test]
+    fn publishes_devices_and_batteries_from_providers() {
+        let (_directory, storage) = temporary_storage();
+        let handle = spawn_with_providers(
+            storage,
+            Vec::new(),
+            Duration::from_secs(60),
+            vec![Box::new(FakeProvider)],
+        )
+        .expect("spawn");
+
+        let snapshot = wait_for_snapshot(&handle);
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].name, "Test mouse");
+        assert_eq!(snapshot[0].connection, ConnectionState::Connected);
+        match &snapshot[0].battery {
+            BatteryState::Known { primary, .. } => assert_eq!(primary.percent(), 64),
+            other => panic!("expected known battery, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cold_start_restores_devices_and_battery() {
+        let (_directory, storage) = temporary_storage();
+        let writer = storage.handle().expect("writer");
+        let device_id = writer
+            .resolve_identity(
+                &DeviceProfile::new("Persisted mouse", DeviceCategory::Mouse).with_provider("test"),
+                &[HardwareKey::WindowsContainerId("persisted".into())],
+            )
+            .expect("identity");
+        writer
+            .record_battery(repository::BatteryRow {
+                device_id,
+                slot: BatterySlot::Main,
+                percent: 42,
+                charging: None,
+                confidence: Confidence::High,
+                source: ProviderId::new("test"),
+                observed_at: repository::unix_millis_now(),
+            })
+            .expect("battery");
+        writer.flush().expect("flush");
+
+        let devices = load_initial_devices(&storage).expect("load");
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].name, "Persisted mouse");
+        match &devices[0].battery {
+            BatteryState::Known { primary, .. } => assert_eq!(primary.percent(), 42),
+            other => panic!("expected known battery, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prefers_specific_names_over_generic_hid_names() {
+        assert!(name_score("MX Master 3S") > name_score("HID 046D:C548"));
+        assert!(name_score("MX Master 3S") > name_score("USB Input Device"));
+    }
+}

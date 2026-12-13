@@ -12,7 +12,7 @@ use tracing::{error, info, warn};
 
 use crate::core::{
     connection::ConnectionState,
-    device::DeviceId,
+    device::{DeviceCategory, DeviceId, Transport},
     identity::{DeviceProfile, HardwareKey, IdentityResolver},
 };
 
@@ -44,6 +44,14 @@ pub enum StorageCommand {
     SetCustomName {
         device_id: DeviceId,
         name: Option<String>,
+    },
+    UpdateDeviceMetadata {
+        device_id: DeviceId,
+        canonical_name: String,
+        vendor: Option<String>,
+        model: Option<String>,
+        category: DeviceCategory,
+        transport: Transport,
     },
     UpsertAlias(NewAlias),
     RecordBattery {
@@ -194,6 +202,31 @@ impl StorageWorker {
     /// Returns an error when the writer thread has stopped.
     pub fn record_battery(&self, reading: BatteryRow) -> Result<(), StorageError> {
         self.send(StorageCommand::RecordBattery { reading })
+    }
+
+    /// Updates the canonical device metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the writer thread has stopped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_device_metadata(
+        &self,
+        device_id: &DeviceId,
+        canonical_name: &str,
+        vendor: Option<&str>,
+        model: Option<&str>,
+        category: DeviceCategory,
+        transport: Transport,
+    ) -> Result<(), StorageError> {
+        self.send(StorageCommand::UpdateDeviceMetadata {
+            device_id: device_id.clone(),
+            canonical_name: canonical_name.to_owned(),
+            vendor: vendor.map(str::to_owned),
+            model: model.map(str::to_owned),
+            category,
+            transport,
+        })
     }
 
     /// Deletes history points older than `older_than`.
@@ -380,6 +413,24 @@ fn apply_command(connection: &Connection, command: &StorageCommand) -> Result<()
         }
         StorageCommand::SetCustomName { device_id, name } => {
             repository::set_custom_name(connection, device_id, name.as_deref())?;
+        }
+        StorageCommand::UpdateDeviceMetadata {
+            device_id,
+            canonical_name,
+            vendor,
+            model,
+            category,
+            transport,
+        } => {
+            repository::update_device_metadata(
+                connection,
+                device_id,
+                canonical_name,
+                vendor.as_deref(),
+                model.as_deref(),
+                *category,
+                *transport,
+            )?;
         }
         StorageCommand::UpsertAlias(alias) => {
             repository::upsert_alias(connection, alias)?;
