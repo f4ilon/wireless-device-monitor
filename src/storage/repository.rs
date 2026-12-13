@@ -405,6 +405,23 @@ pub fn set_parent_receiver(
     Ok(())
 }
 
+/// Stores whether a device is hidden from the main list.
+///
+/// # Errors
+///
+/// Returns a storage error when the update fails.
+pub fn set_device_hidden(
+    connection: &Connection,
+    device_id: &DeviceId,
+    hidden: bool,
+) -> Result<(), StorageError> {
+    connection.execute(
+        "UPDATE devices SET is_hidden = ?2 WHERE id = ?1",
+        params![device_id.as_str(), hidden],
+    )?;
+    Ok(())
+}
+
 /// Stores a user-defined device name.
 ///
 /// # Errors

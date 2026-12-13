@@ -60,11 +60,21 @@ pub fn run() -> anyhow::Result<()> {
     )
     .context("failed to start device discovery")?;
 
-    let theme = platform::system_theme();
+    let theme = match config.theme {
+        config::ThemePreference::System => platform::system_theme(),
+        config::ThemePreference::Light => platform::ThemeMode::Light,
+        config::ThemePreference::Dark => platform::ThemeMode::Dark,
+    };
     let accent_rgb = platform::system_accent().unwrap_or([0, 120, 215]);
     let accent = eframe::egui::Color32::from_rgb(accent_rgb[0], accent_rgb[1], accent_rgb[2]);
-    tracing::info!(?theme, ?accent_rgb, "system theme and accent detected");
+    tracing::info!(
+        ?theme,
+        ?accent_rgb,
+        preference = ?config.theme,
+        "system theme and accent detected"
+    );
 
+    let config_path = platform::paths::config_path();
     let viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([480.0, 720.0])
         .with_min_inner_size([360.0, 480.0]);
@@ -80,6 +90,8 @@ pub fn run() -> anyhow::Result<()> {
         Box::new(move |creation_context| {
             ui::theme::apply(&creation_context.egui_ctx, theme, accent);
             Ok(Box::new(app::WdmApp::new(
+                config,
+                config_path,
                 theme,
                 accent,
                 initial_devices,

@@ -11,8 +11,22 @@ use crate::{
     ui::{icons, theme::Palette},
 };
 
-/// Renders one device card.
-pub fn show(ui: &mut egui::Ui, device: &Device, receiver: Option<&Device>, colors: &Palette) {
+/// User action requested from one device card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardAction {
+    Rename,
+    SetHidden(bool),
+}
+
+/// Renders one device card and returns the requested action.
+pub fn show(
+    ui: &mut egui::Ui,
+    device: &Device,
+    receiver: Option<&Device>,
+    threshold: u8,
+    colors: &Palette,
+) -> Option<CardAction> {
+    let mut action = None;
     let frame = egui::Frame::new()
         .fill(colors.card)
         .stroke(Stroke::new(1.0, colors.border))
@@ -52,7 +66,7 @@ pub fn show(ui: &mut egui::Ui, device: &Device, receiver: Option<&Device>, color
                 ui.allocate_ui_with_layout(
                     egui::vec2(140.0, 0.0),
                     egui::Layout::top_down(egui::Align::Max),
-                    |ui| battery_block(ui, device, colors),
+                    |ui| battery_block(ui, device, threshold, colors),
                 );
             });
 
@@ -73,9 +87,29 @@ pub fn show(ui: &mut egui::Ui, device: &Device, receiver: Option<&Device>, color
                         .color(colors.muted),
                 );
             });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if device.is_hidden {
+                        if ui.small_button("Показать").clicked() {
+                            action = Some(CardAction::SetHidden(false));
+                        }
+                    } else if ui.small_button("Скрыть").clicked() {
+                        action = Some(CardAction::SetHidden(true));
+                    }
+                    if ui
+                        .small_button("Имя")
+                        .on_hover_text("Переименовать устройство")
+                        .clicked()
+                    {
+                        action = Some(CardAction::Rename);
+                    }
+                });
+            });
         });
 
     frame.response.on_hover_text(tooltip(device, receiver));
+    action
 }
 
 fn icon_tile(ui: &mut egui::Ui, category: DeviceCategory, colors: &Palette) {
@@ -89,7 +123,7 @@ fn icon_tile(ui: &mut egui::Ui, category: DeviceCategory, colors: &Palette) {
         });
 }
 
-fn battery_block(ui: &mut egui::Ui, device: &Device, colors: &Palette) {
+fn battery_block(ui: &mut egui::Ui, device: &Device, threshold: u8, colors: &Palette) {
     ui.vertical(|ui| {
         ui.with_layout(
             egui::Layout::right_to_left(egui::Align::Center),
@@ -99,7 +133,7 @@ fn battery_block(ui: &mut egui::Ui, device: &Device, colors: &Palette) {
                 } => {
                     let percent = primary.percent();
                     let stale = *is_stale || device.connection == ConnectionState::Disconnected;
-                    let color = battery_color(percent, stale, colors);
+                    let color = battery_color(percent, stale, threshold, colors);
                     ui.label(
                         RichText::new(format!("{percent}%"))
                             .size(24.0)
@@ -182,13 +216,13 @@ fn slot_row(
     });
 }
 
-fn battery_color(percent: u8, is_stale: bool, colors: &Palette) -> Color32 {
+fn battery_color(percent: u8, is_stale: bool, threshold: u8, colors: &Palette) -> Color32 {
     if is_stale {
         return colors.muted;
     }
-    if percent <= 20 {
+    if percent <= threshold {
         colors.danger
-    } else if percent <= 40 {
+    } else if percent <= threshold.saturating_add(20) {
         colors.warning
     } else {
         colors.success
@@ -334,5 +368,17 @@ mod tests {
     fn confidence_labels_are_readable() {
         assert_eq!(confidence_label(Confidence::High), "высокая");
         assert_eq!(confidence_label(Confidence::Low), "низкая");
+    }
+
+    #[test]
+    fn low_battery_threshold_drives_the_color() {
+        let colors = crate::ui::theme::palette(
+            crate::platform::ThemeMode::Dark,
+            Color32::from_rgb(0, 120, 215),
+        );
+        assert_eq!(battery_color(15, false, 20, &colors), colors.danger);
+        assert_eq!(battery_color(25, false, 20, &colors), colors.warning);
+        assert_eq!(battery_color(80, false, 20, &colors), colors.success);
+        assert_eq!(battery_color(15, true, 20, &colors), colors.muted);
     }
 }

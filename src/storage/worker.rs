@@ -45,6 +45,10 @@ pub enum StorageCommand {
         device_id: DeviceId,
         name: Option<String>,
     },
+    SetHidden {
+        device_id: DeviceId,
+        hidden: bool,
+    },
     UpdateDeviceMetadata {
         device_id: DeviceId,
         canonical_name: String,
@@ -242,6 +246,34 @@ impl StorageWorker {
         self.request(|ack| StorageCommand::PurgeHistory { older_than, ack })
     }
 
+    /// Stores a user-defined device name; `None` restores the system name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the writer thread has stopped.
+    pub fn set_custom_name(
+        &self,
+        device_id: &DeviceId,
+        name: Option<&str>,
+    ) -> Result<(), StorageError> {
+        self.send(StorageCommand::SetCustomName {
+            device_id: device_id.clone(),
+            name: name.map(str::to_owned),
+        })
+    }
+
+    /// Hides or shows a device in the main list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the writer thread has stopped.
+    pub fn set_hidden(&self, device_id: &DeviceId, hidden: bool) -> Result<(), StorageError> {
+        self.send(StorageCommand::SetHidden {
+            device_id: device_id.clone(),
+            hidden,
+        })
+    }
+
     /// Records the receiver a device is connected through.
     ///
     /// # Errors
@@ -433,6 +465,9 @@ fn apply_command(connection: &Connection, command: &StorageCommand) -> Result<()
         }
         StorageCommand::SetCustomName { device_id, name } => {
             repository::set_custom_name(connection, device_id, name.as_deref())?;
+        }
+        StorageCommand::SetHidden { device_id, hidden } => {
+            repository::set_device_hidden(connection, device_id, *hidden)?;
         }
         StorageCommand::UpdateDeviceMetadata {
             device_id,
