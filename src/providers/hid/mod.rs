@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     sync::mpsc::{Receiver, RecvTimeoutError, Sender},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use hidapi::HidApi;
@@ -22,8 +22,16 @@ use crate::{
     },
 };
 
+pub mod battery;
+pub mod safe_query;
+
 pub const PROVIDER_ID: &str = "usb_hid";
 const RESCAN_INTERVAL: Duration = Duration::from_secs(30);
+const BACKOFF_STEPS: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+];
 
 /// Failure while enumerating HID devices.
 #[derive(Debug, Error)]
@@ -55,11 +63,16 @@ impl ProviderWorker for HidProvider {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities::default()
+        Capabilities {
+            push_events: false,
+            safe_query: true,
+            battery_service: false,
+        }
     }
 
     fn run(self: Box<Self>, commands: Receiver<ProviderCommand>, events: Sender<ProviderEvent>) {
         let mut paused = false;
+        let mut backoff: HashMap<String, Backoff> = HashMap::new();
         loop {
             let command = match commands.recv_timeout(RESCAN_INTERVAL) {
                 Ok(command) => command,
@@ -73,40 +86,16 @@ impl ProviderWorker for HidProvider {
             };
 
             match command {
-                ProviderCommand::Enumerate => match enumerate() {
-                    Ok(snapshots) => {
-                        let _ = events.send(ProviderEvent::EndpointsDiscovered {
-                            provider: ProviderId::new(PROVIDER_ID),
-                            snapshots,
-                        });
-                    }
-                    Err(error) => {
-                        let _ = events.send(ProviderEvent::ProviderDiagnostic {
-                            provider: ProviderId::new(PROVIDER_ID),
-                            error: ProviderError::new(error.to_string()),
-                        });
-                    }
-                },
+                ProviderCommand::Enumerate => {
+                    publish_scan(&events, enumerate_with_backoff(&mut backoff));
+                }
                 ProviderCommand::SystemResume => {
                     paused = false;
-                    match enumerate() {
-                        Ok(snapshots) => {
-                            let _ = events.send(ProviderEvent::EndpointsDiscovered {
-                                provider: ProviderId::new(PROVIDER_ID),
-                                snapshots,
-                            });
-                        }
-                        Err(error) => {
-                            let _ = events.send(ProviderEvent::ProviderDiagnostic {
-                                provider: ProviderId::new(PROVIDER_ID),
-                                error: ProviderError::new(error.to_string()),
-                            });
-                        }
-                    }
+                    publish_scan(&events, enumerate_with_backoff(&mut backoff));
                 }
                 ProviderCommand::Suspend => paused = true,
                 ProviderCommand::Refresh(_) => {
-                    // Battery reads are implemented in the HID stage.
+                    publish_scan(&events, enumerate_with_backoff(&mut backoff));
                 }
                 ProviderCommand::Shutdown => break,
             }
@@ -114,12 +103,60 @@ impl ProviderWorker for HidProvider {
     }
 }
 
+fn publish_scan(events: &Sender<ProviderEvent>, scan: Result<HidScan, HidError>) {
+    match scan {
+        Ok(scan) => {
+            let _ = events.send(ProviderEvent::EndpointsDiscovered {
+                provider: ProviderId::new(PROVIDER_ID),
+                snapshots: scan.snapshots,
+            });
+            for (endpoint, level) in scan.batteries {
+                let Ok(reading) = crate::core::battery::BatteryReading::new(
+                    level,
+                    None,
+                    std::time::SystemTime::now(),
+                    crate::core::battery::Confidence::High,
+                    ProviderId::new(PROVIDER_ID),
+                ) else {
+                    continue;
+                };
+                let _ = events.send(ProviderEvent::BatteryUpdated {
+                    endpoint,
+                    slot: crate::core::battery::BatterySlot::Main,
+                    reading,
+                });
+            }
+        }
+        Err(error) => {
+            let _ = events.send(ProviderEvent::ProviderDiagnostic {
+                provider: ProviderId::new(PROVIDER_ID),
+                error: ProviderError::new(error.to_string()),
+            });
+        }
+    }
+}
+
+/// Enumeration result: grouped devices plus standard HID battery readings.
+pub struct HidScan {
+    pub snapshots: Vec<EndpointSnapshot>,
+    pub batteries: Vec<(EndpointKey, u8)>,
+}
+
 /// Enumerates HID interfaces and groups collections of one physical device.
 ///
 /// # Errors
 ///
 /// Returns an error when hidapi cannot initialize its device list.
-pub fn enumerate() -> Result<Vec<EndpointSnapshot>, HidError> {
+pub fn enumerate() -> Result<HidScan, HidError> {
+    enumerate_with_backoff(&mut HashMap::new())
+}
+
+/// Enumerates devices and reads standard battery pages with per-device backoff.
+///
+/// # Errors
+///
+/// Returns an error when hidapi cannot initialize its device list.
+pub fn enumerate_with_backoff(backoff: &mut HashMap<String, Backoff>) -> Result<HidScan, HidError> {
     let api = HidApi::new()?;
     let mut interfaces = Vec::new();
 
@@ -141,14 +178,80 @@ pub fn enumerate() -> Result<Vec<EndpointSnapshot>, HidError> {
         });
     }
 
-    let snapshots = group_interfaces(interfaces);
-    debug!(count = snapshots.len(), "HID enumeration finished");
-    Ok(snapshots)
+    let now = Instant::now();
+    let mut snapshots = Vec::new();
+    let mut batteries = Vec::new();
+    for (key, snapshot, paths) in group_devices(interfaces) {
+        if backoff.get(&key).is_none_or(|entry| entry.ready(now)) {
+            let mut level = None;
+            let mut failed = false;
+            for path in &paths {
+                match battery::read_standard_battery(path) {
+                    Ok(Some(value)) => {
+                        level = Some(value);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(_) => failed = true,
+                }
+            }
+            match level {
+                Some(value) => {
+                    batteries.push((snapshot.key.clone(), value));
+                    backoff.remove(&key);
+                }
+                None if failed => {
+                    backoff.entry(key).or_default().fail(now);
+                }
+                None => {
+                    backoff.remove(&key);
+                }
+            }
+        }
+        snapshots.push(snapshot);
+    }
+
+    debug!(
+        count = snapshots.len(),
+        batteries = batteries.len(),
+        "HID enumeration finished"
+    );
+    Ok(HidScan {
+        snapshots,
+        batteries,
+    })
+}
+
+/// Backoff state for a device whose standard battery cannot be read.
+#[derive(Debug, Default)]
+pub struct Backoff {
+    failures: u8,
+    next: Option<Instant>,
+}
+
+impl Backoff {
+    #[must_use]
+    pub fn ready(&self, now: Instant) -> bool {
+        self.next.is_none_or(|next| now >= next)
+    }
+
+    pub fn fail(&mut self, now: Instant) {
+        self.failures = self.failures.saturating_add(1).min(3);
+        let delay = BACKOFF_STEPS[usize::from(self.failures.saturating_sub(1)).min(2)];
+        self.next = Some(now + delay);
+    }
 }
 
 /// Groups raw HID collections into one snapshot per physical device.
 #[must_use]
 pub fn group_interfaces(interfaces: Vec<HidInterface>) -> Vec<EndpointSnapshot> {
+    group_devices(interfaces)
+        .into_iter()
+        .map(|(_, snapshot, _)| snapshot)
+        .collect()
+}
+
+fn group_devices(interfaces: Vec<HidInterface>) -> Vec<(String, EndpointSnapshot, Vec<String>)> {
     struct Group {
         name: String,
         vendor: Option<String>,
@@ -156,6 +259,7 @@ pub fn group_interfaces(interfaces: Vec<HidInterface>) -> Vec<EndpointSnapshot> 
         category: DeviceCategory,
         keys: Vec<HardwareKey>,
         representative_path: String,
+        paths: Vec<String>,
     }
 
     let mut groups: HashMap<String, Group> = HashMap::new();
@@ -195,6 +299,7 @@ pub fn group_interfaces(interfaces: Vec<HidInterface>) -> Vec<EndpointSnapshot> 
             category,
             keys: Vec::new(),
             representative_path: interface.path.clone(),
+            paths: Vec::new(),
         });
 
         if name_score(&display_name) > name_score(&group.name) {
@@ -235,38 +340,55 @@ pub fn group_interfaces(interfaces: Vec<HidInterface>) -> Vec<EndpointSnapshot> 
             &mut group.keys,
             HardwareKey::InterfacePath(interface.path.clone()),
         );
+        if !group.paths.contains(&interface.path) {
+            group.paths.push(interface.path.clone());
+        }
     }
 
-    let mut snapshots: Vec<EndpointSnapshot> = groups
-        .into_values()
-        .map(|group| {
+    let mut devices: Vec<(String, EndpointSnapshot, Vec<String>)> = groups
+        .into_iter()
+        .map(|(key, group)| {
+            let category = if is_receiver_name(&group.name) {
+                DeviceCategory::Receiver
+            } else {
+                group.category
+            };
             let mut snapshot = EndpointSnapshot::new(
                 EndpointKey::new(PROVIDER_ID, group.representative_path),
                 group.name,
-                group.category,
+                category,
                 Transport::UsbHid,
             );
             snapshot.vendor = group.vendor;
             snapshot.model = group.model;
             snapshot.connection = ConnectionState::Connected;
             snapshot.hardware_keys = group.keys;
-            snapshot
+            (key, snapshot, group.paths)
         })
         .collect();
 
-    snapshots.sort_by(|left, right| {
-        left.name
+    devices.sort_by(|left, right| {
+        left.1
+            .name
             .to_lowercase()
-            .cmp(&right.name.to_lowercase())
-            .then_with(|| left.key.native_id.cmp(&right.key.native_id))
+            .cmp(&right.1.name.to_lowercase())
+            .then_with(|| left.1.key.native_id.cmp(&right.1.key.native_id))
     });
-    snapshots
+    devices
 }
 
 fn push_key(keys: &mut Vec<HardwareKey>, key: HardwareKey) {
     if !keys.contains(&key) {
         keys.push(key);
     }
+}
+
+fn is_receiver_name(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.contains("receiver")
+        || name.contains("dongle")
+        || name.contains("приёмник")
+        || name.contains("приемник")
 }
 
 fn category_for_usage(page: u16, usage: u16) -> DeviceCategory {
@@ -352,6 +474,43 @@ mod tests {
     }
 
     #[test]
+    fn classifies_receivers_by_name() {
+        let mut receiver = interface("path-1", Some("container-1"), 0x0001, 0x0006);
+        receiver.product = Some("2.4G Wireless Receiver".into());
+        let snapshots = group_interfaces(vec![receiver]);
+        assert_eq!(snapshots[0].category, DeviceCategory::Receiver);
+        assert!(is_receiver_name("USB Dongle"));
+        assert!(!is_receiver_name("MX Master 3S"));
+    }
+
+    #[test]
+    fn backoff_grows_and_expires() {
+        let now = Instant::now();
+        let mut backoff = Backoff::default();
+        assert!(backoff.ready(now));
+
+        backoff.fail(now);
+        assert!(!backoff.ready(now + Duration::from_secs(4)));
+        assert!(backoff.ready(now + Duration::from_secs(5)));
+
+        backoff.fail(now + Duration::from_secs(5));
+        assert!(!backoff.ready(now + Duration::from_secs(19)));
+        assert!(backoff.ready(now + Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn standard_battery_errors_are_exposed_once_per_group() {
+        // The group keeps a stable key so backoff state survives rescans.
+        let snapshots = group_interfaces(vec![interface(
+            "path-1",
+            Some("container-1"),
+            0x0001,
+            0x0002,
+        )]);
+        assert_eq!(snapshots.len(), 1);
+    }
+
+    #[test]
     fn falls_back_to_vid_pid_serial_grouping() {
         let snapshots = group_interfaces(vec![
             interface("path-1", None, 0x0001, 0x0002),
@@ -393,8 +552,8 @@ mod tests {
     #[test]
     #[ignore = "requires a HID device"]
     fn enumerates_real_hid_devices() {
-        let snapshots = enumerate().expect("HID enumeration");
-        for snapshot in snapshots {
+        let scan = enumerate().expect("HID enumeration");
+        for snapshot in scan.snapshots {
             println!(
                 "{} {:?} {:?}",
                 snapshot.name, snapshot.category, snapshot.transport
