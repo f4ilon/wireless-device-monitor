@@ -40,9 +40,23 @@ pub enum DiscoveryError {
     Thread(#[from] std::io::Error),
 }
 
+/// UI requests applied by the discovery thread, which owns storage access.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiCommand {
+    Rename {
+        device_id: DeviceId,
+        name: Option<String>,
+    },
+    SetHidden {
+        device_id: DeviceId,
+        hidden: bool,
+    },
+}
+
 /// Receiver for immutable device snapshots consumed by the UI.
 pub struct DiscoveryHandle {
     snapshots: Receiver<Arc<Vec<Device>>>,
+    commands: Sender<UiCommand>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -52,6 +66,41 @@ impl DiscoveryHandle {
     #[must_use]
     pub fn try_recv(&self) -> Option<Arc<Vec<Device>>> {
         self.snapshots.try_recv().ok()
+    }
+
+    /// Renames a device; an empty name restores the system name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the discovery thread has stopped.
+    pub fn rename(
+        &self,
+        device_id: &DeviceId,
+        name: Option<&str>,
+    ) -> Result<(), std::sync::mpsc::SendError<UiCommand>> {
+        self.commands.send(UiCommand::Rename {
+            device_id: device_id.clone(),
+            name: name
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+        })
+    }
+
+    /// Hides or shows a device in the list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the discovery thread has stopped.
+    pub fn set_hidden(
+        &self,
+        device_id: &DeviceId,
+        hidden: bool,
+    ) -> Result<(), std::sync::mpsc::SendError<UiCommand>> {
+        self.commands.send(UiCommand::SetHidden {
+            device_id: device_id.clone(),
+            hidden,
+        })
     }
 }
 
@@ -122,6 +171,7 @@ fn spawn_with_options(
     control: Receiver<SystemEvent>,
 ) -> Result<DiscoveryHandle, DiscoveryError> {
     let (publisher, snapshots) = mpsc::channel();
+    let (command_tx, command_rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
 
@@ -137,12 +187,14 @@ fn spawn_with_options(
                 disconnect_debounce,
                 monitor,
                 control,
+                command_rx,
             );
             service.run(&stop_thread);
         })?;
 
     Ok(DiscoveryHandle {
         snapshots,
+        commands: command_tx,
         stop,
         thread: Some(thread),
     })
@@ -158,6 +210,7 @@ struct DiscoveryService {
     pending_removals: HashMap<EndpointKey, Instant>,
     disconnect_debounce: Duration,
     control: Receiver<SystemEvent>,
+    commands: Receiver<UiCommand>,
     _monitor: Option<SystemEventMonitor>,
     suspended: bool,
     stabilize_until: Instant,
@@ -180,6 +233,7 @@ impl DiscoveryService {
         disconnect_debounce: Duration,
         monitor: Option<SystemEventMonitor>,
         control: Receiver<SystemEvent>,
+        commands: Receiver<UiCommand>,
     ) -> Self {
         let mut manager = crate::core::provider_manager::ProviderManager::new(poll_interval);
         for provider in providers {
@@ -205,6 +259,7 @@ impl DiscoveryService {
             pending_removals: HashMap::new(),
             disconnect_debounce,
             control,
+            commands,
             _monitor: monitor,
             suspended: false,
             stabilize_until: Instant::now(),
@@ -225,6 +280,9 @@ impl DiscoveryService {
         while !stop.load(Ordering::Relaxed) {
             while let Ok(event) = self.control.try_recv() {
                 self.handle_system_event(event);
+            }
+            while let Ok(command) = self.commands.try_recv() {
+                self.apply_ui_command(command);
             }
             if let Some(at) = self.enumerate_at
                 && Instant::now() >= at
@@ -375,6 +433,7 @@ impl DiscoveryService {
                     id: device_id.clone(),
                     name: snapshot.name.clone(),
                     custom_name: None,
+                    is_hidden: false,
                     vendor: snapshot.vendor.clone(),
                     model: snapshot.model.clone(),
                     category: snapshot.category,
@@ -653,6 +712,37 @@ impl DiscoveryService {
         }
     }
 
+    fn apply_ui_command(&mut self, command: UiCommand) {
+        match command {
+            UiCommand::Rename { device_id, name } => {
+                let Some(device) = self.devices.get_mut(&device_id) else {
+                    return;
+                };
+                if device.custom_name == name {
+                    return;
+                }
+                device.custom_name = name.clone();
+                self.dirty = true;
+                if let Some(writer) = self.storage.handle() {
+                    let _ = writer.set_custom_name(&device_id, name.as_deref());
+                }
+            }
+            UiCommand::SetHidden { device_id, hidden } => {
+                let Some(device) = self.devices.get_mut(&device_id) else {
+                    return;
+                };
+                if device.is_hidden == hidden {
+                    return;
+                }
+                device.is_hidden = hidden;
+                self.dirty = true;
+                if let Some(writer) = self.storage.handle() {
+                    let _ = writer.set_hidden(&device_id, hidden);
+                }
+            }
+        }
+    }
+
     /// Marks persisted devices that no provider has reported as disconnected.
     fn reconcile_missing(&mut self) {
         let missing: Vec<DeviceId> = self
@@ -720,6 +810,7 @@ pub fn load_initial_devices(storage: &Storage) -> Result<Vec<Device>, StorageErr
             id: row.id.clone(),
             name: row.canonical_name.clone(),
             custom_name: row.custom_name.clone(),
+            is_hidden: row.is_hidden,
             vendor: row.vendor.clone(),
             model: row.model.clone(),
             category: row.category,
@@ -869,6 +960,7 @@ mod tests {
             id: id.clone(),
             name: "Test mouse".into(),
             custom_name: None,
+            is_hidden: false,
             vendor: None,
             model: None,
             category: DeviceCategory::Mouse,
@@ -967,6 +1059,7 @@ mod tests {
             Duration::from_millis(100),
             None,
             mpsc::channel().1,
+            mpsc::channel().1,
         );
 
         let device_id = DeviceId::new("test-device");
@@ -977,6 +1070,7 @@ mod tests {
                 id: device_id.clone(),
                 name: "Test mouse".into(),
                 custom_name: None,
+                is_hidden: false,
                 vendor: None,
                 model: None,
                 category: DeviceCategory::Mouse,
@@ -1027,6 +1121,7 @@ mod tests {
             Duration::from_millis(40),
             None,
             control_rx,
+            mpsc::channel().1,
         );
 
         let device_id = DeviceId::new("test-device");
@@ -1037,6 +1132,7 @@ mod tests {
                 id: device_id.clone(),
                 name: "Test mouse".into(),
                 custom_name: None,
+                is_hidden: false,
                 vendor: None,
                 model: None,
                 category: DeviceCategory::Mouse,
@@ -1083,6 +1179,7 @@ mod tests {
             Duration::from_secs(2),
             None,
             mpsc::channel().1,
+            mpsc::channel().1,
         );
 
         let device_id = DeviceId::new("test-device");
@@ -1117,6 +1214,7 @@ mod tests {
             publisher,
             Duration::from_secs(2),
             None,
+            mpsc::channel().1,
             mpsc::channel().1,
         );
 
@@ -1163,6 +1261,7 @@ mod tests {
             publisher,
             Duration::from_secs(2),
             None,
+            mpsc::channel().1,
             mpsc::channel().1,
         );
 
@@ -1220,6 +1319,7 @@ mod tests {
             Duration::from_secs(2),
             None,
             mpsc::channel().1,
+            mpsc::channel().1,
         );
 
         let device_id = DeviceId::new("test-device");
@@ -1243,6 +1343,44 @@ mod tests {
     }
 
     #[test]
+    fn ui_commands_rename_and_hide_devices() {
+        let (_directory, storage) = temporary_storage();
+        let (publisher, _snapshots) = mpsc::channel();
+        let mut service = DiscoveryService::new(
+            storage,
+            Vec::new(),
+            Duration::from_secs(60),
+            Vec::new(),
+            publisher,
+            Duration::from_millis(10),
+            None,
+            mpsc::channel().1,
+            mpsc::channel().1,
+        );
+
+        let device_id = DeviceId::new("test-device");
+        service.devices.insert(
+            device_id.clone(),
+            test_device(&device_id, BatteryState::Unknown),
+        );
+
+        service.apply_ui_command(UiCommand::Rename {
+            device_id: device_id.clone(),
+            name: Some("My mouse".into()),
+        });
+        assert_eq!(
+            service.devices[&device_id].custom_name.as_deref(),
+            Some("My mouse")
+        );
+
+        service.apply_ui_command(UiCommand::SetHidden {
+            device_id: device_id.clone(),
+            hidden: true,
+        });
+        assert!(service.devices[&device_id].is_hidden);
+    }
+
+    #[test]
     fn links_receiver_children_to_their_dongle() {
         let (_directory, storage) = temporary_storage();
         let (publisher, _snapshots) = mpsc::channel();
@@ -1254,6 +1392,7 @@ mod tests {
             publisher,
             Duration::from_millis(10),
             None,
+            mpsc::channel().1,
             mpsc::channel().1,
         );
 

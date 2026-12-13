@@ -6,22 +6,30 @@ use crate::{
     app::state::{AppState, DeviceFilter},
     core::device::{Device, DeviceCategory, DeviceId},
     ui::{
-        device_card,
+        device_card::{self, CardAction},
         theme::{Palette, palette},
     },
 };
 
-/// Renders the main dashboard.
-pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
+/// Requested navigation or card action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiAction {
+    OpenSettings,
+    Card(DeviceId, CardAction),
+}
+
+/// Renders the main dashboard and returns the actions the user requested.
+pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> Vec<UiAction> {
     let colors = palette(state.theme, state.accent);
     let width = ui.available_width();
+    let mut actions = Vec::new();
 
     egui::Frame::new()
         .fill(colors.panel)
         .inner_margin(20)
         .show(ui, |ui| {
             ui.set_width((width - 40.0).max(200.0));
-            header(ui, state, &colors);
+            header(ui, state, &colors, &mut actions);
             ui.add_space(14.0);
             filters(ui, state, &colors);
             ui.add_space(12.0);
@@ -51,7 +59,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
                                 .parent_receiver
                                 .as_ref()
                                 .and_then(|id| receivers.get(id).copied());
-                            device_card::show(ui, device, receiver, &colors);
+                            if let Some(action) = device_card::show(
+                                ui,
+                                device,
+                                receiver,
+                                state.low_battery_threshold,
+                                &colors,
+                            ) {
+                                actions.push(UiAction::Card(device.id.clone(), action));
+                            }
                             ui.add_space(8.0);
                         }
                     });
@@ -59,25 +75,36 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) {
 
             footer(ui, &colors, state.devices.len());
         });
+
+    actions
 }
 
-fn header(ui: &mut egui::Ui, state: &AppState, colors: &Palette) {
+fn header(ui: &mut egui::Ui, state: &AppState, colors: &Palette, actions: &mut Vec<UiAction>) {
     let summary = state.summary();
-    ui.label(
-        RichText::new("Wireless Device Monitor")
-            .size(24.0)
-            .strong()
-            .color(colors.text),
-    );
-    ui.add_space(2.0);
-    ui.label(
-        RichText::new(format!(
-            "{} подключено · {} спит · {} без данных",
-            summary.connected, summary.sleeping, summary.no_data
-        ))
-        .size(12.0)
-        .color(colors.muted),
-    );
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new("Wireless Device Monitor")
+                    .size(24.0)
+                    .strong()
+                    .color(colors.text),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} подключено · {} спит · {} без данных",
+                    summary.connected, summary.sleeping, summary.no_data
+                ))
+                .size(12.0)
+                .color(colors.muted),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Настройки").clicked() {
+                actions.push(UiAction::OpenSettings);
+            }
+        });
+    });
 }
 
 fn filters(ui: &mut egui::Ui, state: &mut AppState, colors: &Palette) {

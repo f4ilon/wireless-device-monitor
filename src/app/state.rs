@@ -1,6 +1,7 @@
 use eframe::egui::Color32;
 
 use crate::{
+    config::ThemePreference,
     core::{
         battery::BatteryState,
         connection::ConnectionState,
@@ -17,6 +18,14 @@ pub enum DeviceFilter {
     Connected,
     Sleeping,
     NoData,
+}
+
+/// Which page is visible in the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Page {
+    #[default]
+    Dashboard,
+    Settings,
 }
 
 impl DeviceFilter {
@@ -40,6 +49,7 @@ pub struct Summary {
     pub connected: usize,
     pub sleeping: usize,
     pub no_data: usize,
+    pub hidden: usize,
 }
 
 /// UI-facing application state.
@@ -48,31 +58,47 @@ pub struct Summary {
 pub struct AppState {
     pub devices: Vec<Device>,
     pub theme: ThemeMode,
+    pub theme_preference: ThemePreference,
     pub accent: Color32,
     pub filter: DeviceFilter,
+    pub page: Page,
+    pub low_battery_threshold: u8,
     /// Receivers with paired devices are hidden from the list by default.
     pub show_receivers: bool,
+    /// Devices hidden by the user are listed in settings and can be shown here.
+    pub show_hidden: bool,
 }
 
 impl AppState {
     #[must_use]
-    pub fn new(theme: ThemeMode, accent: Color32, devices: Vec<Device>) -> Self {
+    pub fn new(
+        theme: ThemeMode,
+        theme_preference: ThemePreference,
+        accent: Color32,
+        low_battery_threshold: u8,
+        devices: Vec<Device>,
+    ) -> Self {
         Self {
             devices,
             theme,
+            theme_preference,
             accent,
             filter: DeviceFilter::default(),
+            page: Page::default(),
+            low_battery_threshold,
             show_receivers: false,
+            show_hidden: false,
         }
     }
 
-    /// Returns devices for the list: filter applied, receiver dongles hidden
-    /// while their children are known, connected devices first.
+    /// Returns devices for the list: filter applied, hidden devices and
+    /// receiver dongles excluded, connected devices first.
     #[must_use]
     pub fn visible_devices(&self) -> Vec<&Device> {
         let mut devices: Vec<&Device> = self
             .devices
             .iter()
+            .filter(|device| self.show_hidden || !device.is_hidden)
             .filter(|device| !self.is_hidden_receiver(device))
             .filter(|device| self.filter.matches(device))
             .collect();
@@ -100,15 +126,14 @@ impl AppState {
             .any(|child| child.parent_receiver.as_ref() == Some(&device.id))
     }
 
-    /// Counts over the logical devices (hidden receivers excluded).
+    /// Counts over the logical devices (hidden devices excluded).
     #[must_use]
     pub fn summary(&self) -> Summary {
         let mut summary = Summary::default();
-        for device in self
-            .devices
-            .iter()
-            .filter(|device| !self.is_hidden_receiver(device))
-        {
+        for device in self.devices.iter().filter(|device| !device.is_hidden) {
+            if self.is_hidden_receiver(device) {
+                continue;
+            }
             summary.total += 1;
             match device.connection {
                 ConnectionState::Connected => summary.connected += 1,
@@ -122,7 +147,21 @@ impl AppState {
                 summary.no_data += 1;
             }
         }
+        summary.hidden = self
+            .devices
+            .iter()
+            .filter(|device| device.is_hidden)
+            .count();
         summary
+    }
+
+    /// Hidden devices listed in settings.
+    #[must_use]
+    pub fn hidden_devices(&self) -> Vec<&Device> {
+        self.devices
+            .iter()
+            .filter(|device| device.is_hidden)
+            .collect()
     }
 }
 
@@ -158,6 +197,7 @@ mod tests {
             id: DeviceId::new(id),
             name: name.to_owned(),
             custom_name: None,
+            is_hidden: false,
             vendor: None,
             model: None,
             category,
@@ -186,6 +226,16 @@ mod tests {
         }
     }
 
+    fn state(devices: Vec<Device>) -> AppState {
+        AppState::new(
+            ThemeMode::Dark,
+            ThemePreference::System,
+            Color32::WHITE,
+            20,
+            devices,
+        )
+    }
+
     #[test]
     fn hides_receiver_dongles_that_have_children() {
         let mut receiver = device(
@@ -205,11 +255,7 @@ mod tests {
         mouse.parent_receiver = Some(receiver.id.clone());
         receiver.id = DeviceId::new("receiver");
 
-        let mut state = AppState::new(
-            ThemeMode::Dark,
-            Color32::from_rgb(0, 120, 215),
-            vec![receiver, mouse],
-        );
+        let mut state = state(vec![receiver, mouse]);
         let visible = state.visible_devices();
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].name, "Lunacy");
@@ -243,7 +289,7 @@ mod tests {
                 BatteryState::Unsupported,
             ),
         ];
-        let mut state = AppState::new(ThemeMode::Dark, Color32::WHITE, devices);
+        let mut state = state(devices);
 
         state.filter = DeviceFilter::Connected;
         assert_eq!(state.visible_devices().len(), 1);
@@ -273,12 +319,39 @@ mod tests {
                 BatteryState::Unknown,
             ),
         ];
-        let state = AppState::new(ThemeMode::Dark, Color32::WHITE, devices);
+        let state = state(devices);
         let summary = state.summary();
         assert_eq!(summary.total, 2);
         assert_eq!(summary.connected, 1);
         assert_eq!(summary.sleeping, 1);
         assert_eq!(summary.no_data, 1);
+    }
+
+    #[test]
+    fn hidden_devices_are_filtered_and_listed() {
+        let mut hidden = device(
+            "hidden",
+            "Old mouse",
+            DeviceCategory::Mouse,
+            ConnectionState::Disconnected,
+            BatteryState::Unsupported,
+        );
+        hidden.is_hidden = true;
+        let visible = device(
+            "visible",
+            "New mouse",
+            DeviceCategory::Mouse,
+            ConnectionState::Connected,
+            known(90),
+        );
+        let mut state = state(vec![hidden, visible]);
+
+        assert_eq!(state.visible_devices().len(), 1);
+        assert_eq!(state.summary().hidden, 1);
+        assert_eq!(state.hidden_devices().len(), 1);
+
+        state.show_hidden = true;
+        assert_eq!(state.visible_devices().len(), 2);
     }
 
     #[test]
@@ -299,7 +372,7 @@ mod tests {
                 known(50),
             ),
         ];
-        let state = AppState::new(ThemeMode::Dark, Color32::WHITE, devices);
+        let state = state(devices);
         let visible = state.visible_devices();
         assert_eq!(visible[0].name, "Alpha");
     }
