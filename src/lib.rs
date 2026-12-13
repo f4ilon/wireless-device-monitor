@@ -1,9 +1,12 @@
 //! Wireless Device Monitor — universal wireless device monitor for Windows.
 
 pub mod app;
+pub mod config;
 pub mod core;
 pub mod logging;
 pub mod platform;
+pub mod providers;
+pub mod storage;
 pub mod ui;
 
 use anyhow::Context as _;
@@ -30,6 +33,23 @@ pub fn run() -> anyhow::Result<()> {
         let _ = platform::single_instance::focus_existing_window(APP_NAME);
         return Ok(());
     };
+
+    let config = config::load_or_default(&platform::paths::config_path());
+    tracing::info!(
+        poll_interval_secs = config.poll_interval_secs,
+        low_battery_threshold = config.low_battery_threshold,
+        retention_days = config.history_retention_days,
+        "configuration loaded"
+    );
+
+    let storage = storage::Storage::open(platform::paths::db_path(), config.history_retention_days)
+        .context("failed to open the database")?;
+    tracing::info!(
+        path = %storage.path().display(),
+        read_only = storage.is_read_only(),
+        devices = storage.devices().context("failed to read devices")?.len(),
+        "storage ready"
+    );
 
     let theme = platform::system_theme();
     tracing::info!(?theme, "system theme detected");

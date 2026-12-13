@@ -88,6 +88,23 @@ impl DeviceCategory {
             Self::Other => "other",
         }
     }
+
+    /// Parses a value stored in SQLite.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "mouse" => Some(Self::Mouse),
+            "keyboard" => Some(Self::Keyboard),
+            "headset" => Some(Self::Headset),
+            "earbuds" => Some(Self::Earbuds),
+            "gamepad" => Some(Self::Gamepad),
+            "stylus" => Some(Self::Stylus),
+            "speaker" => Some(Self::Speaker),
+            "receiver" => Some(Self::Receiver),
+            "other" => Some(Self::Other),
+            _ => None,
+        }
+    }
 }
 
 /// Physical transport that currently carries the device connection.
@@ -112,6 +129,20 @@ impl Transport {
             Self::UsbReceiver24Ghz => "usb_receiver_24ghz",
             Self::Wifi => "wifi",
             Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parses a value stored in SQLite.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "bt_classic" => Some(Self::BluetoothClassic),
+            "ble" => Some(Self::Ble),
+            "usb_hid" => Some(Self::UsbHid),
+            "usb_receiver_24ghz" => Some(Self::UsbReceiver24Ghz),
+            "wifi" => Some(Self::Wifi),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
         }
     }
 }

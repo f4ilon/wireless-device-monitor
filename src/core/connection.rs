@@ -40,6 +40,19 @@ impl ConnectionState {
         }
     }
 
+    /// Parses a value stored in SQLite.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "connected" => Some(Self::Connected),
+            "sleeping" => Some(Self::Sleeping),
+            "paired" => Some(Self::Paired),
+            "disconnected" => Some(Self::Disconnected),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+
     const fn rank(self) -> u8 {
         match self {
             Self::Connected => 4,

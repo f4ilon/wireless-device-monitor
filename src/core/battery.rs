@@ -24,6 +24,18 @@ impl BatterySlot {
             Self::Case => "case",
         }
     }
+
+    /// Parses a value stored in SQLite.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "main" => Some(Self::Main),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            "case" => Some(Self::Case),
+            _ => None,
+        }
+    }
 }
 
 /// How trustworthy a battery reading is.
@@ -34,6 +46,29 @@ pub enum Confidence {
     Low,
     Medium,
     High,
+}
+
+impl Confidence {
+    /// Numeric rank stored in SQLite: `Low = 1`, `Medium = 2`, `High = 3`.
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Low => 1,
+            Self::Medium => 2,
+            Self::High => 3,
+        }
+    }
+
+    /// Parses the stored numeric rank.
+    #[must_use]
+    pub const fn from_rank(rank: u8) -> Option<Self> {
+        match rank {
+            1 => Some(Self::Low),
+            2 => Some(Self::Medium),
+            3 => Some(Self::High),
+            _ => None,
+        }
+    }
 }
 
 /// A validated battery reading from one provider.

@@ -22,4 +22,24 @@ pub mod paths {
     pub fn log_dir() -> PathBuf {
         data_dir().join("logs")
     }
+
+    /// Returns the directory for the local SQLite database.
+    #[must_use]
+    pub fn db_path() -> PathBuf {
+        data_dir().join("wdm.db")
+    }
+
+    /// Returns the roaming directory for user configuration.
+    #[must_use]
+    pub fn config_dir() -> PathBuf {
+        std::env::var_os("APPDATA")
+            .map_or_else(data_dir, PathBuf::from)
+            .join("WDM")
+    }
+
+    /// Returns the path of `config.json`.
+    #[must_use]
+    pub fn config_path() -> PathBuf {
+        config_dir().join("config.json")
+    }
 }
