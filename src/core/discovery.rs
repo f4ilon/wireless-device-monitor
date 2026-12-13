@@ -154,6 +154,7 @@ struct DiscoveryService {
     devices: HashMap<DeviceId, Device>,
     endpoints: HashMap<EndpointKey, DeviceId>,
     endpoint_states: HashMap<EndpointKey, ConnectionState>,
+    endpoint_parents: HashMap<EndpointKey, EndpointKey>,
     pending_removals: HashMap<EndpointKey, Instant>,
     disconnect_debounce: Duration,
     control: Receiver<SystemEvent>,
@@ -200,6 +201,7 @@ impl DiscoveryService {
             devices,
             endpoints: HashMap::new(),
             endpoint_states: HashMap::new(),
+            endpoint_parents: HashMap::new(),
             pending_removals: HashMap::new(),
             disconnect_debounce,
             control,
@@ -358,6 +360,9 @@ impl DiscoveryService {
         self.endpoint_states
             .insert(snapshot.key.clone(), snapshot.connection);
         self.pending_removals.remove(&snapshot.key);
+        if let Some(parent) = snapshot.parent_receiver.clone() {
+            self.endpoint_parents.insert(snapshot.key.clone(), parent);
+        }
 
         let now = SystemTime::now();
         let connection = self.connection_for(&device_id);
@@ -398,6 +403,12 @@ impl DiscoveryService {
                 && snapshot.category != DeviceCategory::Other
             {
                 device.category = snapshot.category;
+                metadata_changed = true;
+            }
+            if snapshot.category == DeviceCategory::Receiver
+                && device.category != DeviceCategory::Receiver
+            {
+                device.category = DeviceCategory::Receiver;
                 metadata_changed = true;
             }
             if snapshot.transport != Transport::Unknown
@@ -448,7 +459,45 @@ impl DiscoveryService {
             state: connection,
             now: repository::unix_millis(now),
         });
+        self.link_receiver_parents(&snapshot.key);
         self.dirty = true;
+    }
+
+    /// Links receiver children and their dongle once both endpoints are known,
+    /// in whichever order the provider reports them.
+    fn link_receiver_parents(&mut self, endpoint: &EndpointKey) {
+        let related: Vec<(EndpointKey, EndpointKey)> = self
+            .endpoint_parents
+            .iter()
+            .filter(|(child, parent)| *child == endpoint || *parent == endpoint)
+            .map(|(child, parent)| (child.clone(), parent.clone()))
+            .collect();
+        for (child, parent) in related {
+            self.link_receiver_parent(&child, &parent);
+        }
+    }
+
+    fn link_receiver_parent(&mut self, child: &EndpointKey, parent: &EndpointKey) {
+        let (Some(child_id), Some(parent_id)) = (
+            self.endpoints.get(child).cloned(),
+            self.endpoints.get(parent).cloned(),
+        ) else {
+            return;
+        };
+        if child_id == parent_id {
+            return;
+        }
+        let Some(device) = self.devices.get_mut(&child_id) else {
+            return;
+        };
+        if device.parent_receiver.as_ref() == Some(&parent_id) {
+            return;
+        }
+        device.parent_receiver = Some(parent_id.clone());
+        self.dirty = true;
+        if let Some(writer) = self.storage.handle() {
+            let _ = writer.set_parent_receiver(&child_id, Some(&parent_id));
+        }
     }
 
     fn apply_battery(
@@ -527,6 +576,7 @@ impl DiscoveryService {
         };
         self.endpoint_states.remove(endpoint);
         self.pending_removals.remove(endpoint);
+        self.endpoint_parents.remove(endpoint);
 
         let connection = self.connection_for(&device_id);
         let state = if connection == ConnectionState::Unknown {
@@ -1190,5 +1240,56 @@ mod tests {
             service.devices[&device_id].battery,
             BatteryState::Known { is_stale: true, .. }
         ));
+    }
+
+    #[test]
+    fn links_receiver_children_to_their_dongle() {
+        let (_directory, storage) = temporary_storage();
+        let (publisher, _snapshots) = mpsc::channel();
+        let mut service = DiscoveryService::new(
+            storage,
+            Vec::new(),
+            Duration::from_secs(60),
+            Vec::new(),
+            publisher,
+            Duration::from_millis(10),
+            None,
+            mpsc::channel().1,
+        );
+
+        let receiver_key = EndpointKey::new("hid", "receiver-1");
+        let mut receiver = EndpointSnapshot::new(
+            receiver_key.clone(),
+            "USB Receiver",
+            DeviceCategory::Receiver,
+            Transport::UsbHid,
+        );
+        receiver.connection = ConnectionState::Connected;
+        receiver.add_keys([HardwareKey::WindowsContainerId("receiver".into())]);
+        service.apply_snapshot(receiver);
+
+        let child_key = EndpointKey::new("hid", "receiver-1#2");
+        let mut child = EndpointSnapshot::new(
+            child_key.clone(),
+            "MX Master 3S",
+            DeviceCategory::Mouse,
+            Transport::UsbReceiver24Ghz,
+        );
+        child.receiver_slot = Some(2);
+        child.parent_receiver = Some(receiver_key.clone());
+        child.connection = ConnectionState::Connected;
+        child.add_keys([HardwareKey::ReceiverChild {
+            receiver_key: "receiver-1".into(),
+            slot: 2,
+        }]);
+        service.apply_snapshot(child);
+
+        let receiver_id = service.endpoints[&receiver_key].clone();
+        let child_id = service.endpoints[&child_key].clone();
+        assert_ne!(receiver_id, child_id);
+        assert_eq!(
+            service.devices[&child_id].parent_receiver.as_ref(),
+            Some(&receiver_id)
+        );
     }
 }

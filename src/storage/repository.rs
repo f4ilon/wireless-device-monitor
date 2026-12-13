@@ -388,6 +388,23 @@ pub fn update_device_metadata(
     Ok(())
 }
 
+/// Stores the receiver a device is connected through.
+///
+/// # Errors
+///
+/// Returns a storage error when the update fails.
+pub fn set_parent_receiver(
+    connection: &Connection,
+    device_id: &DeviceId,
+    parent: Option<&DeviceId>,
+) -> Result<(), StorageError> {
+    connection.execute(
+        "UPDATE devices SET parent_receiver_id = ?2 WHERE id = ?1",
+        params![device_id.as_str(), parent.map(DeviceId::as_str)],
+    )?;
+    Ok(())
+}
+
 /// Stores a user-defined device name.
 ///
 /// # Errors

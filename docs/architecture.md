@@ -127,11 +127,11 @@ src/
 - **`DeviceId` (UUID v4 / канонический ключ в БД)** — стабильный внутренний идентификатор логического устройства пользователя.
 - **`EndpointKey { provider, native_id }`** — оперативный ключ конкретного провайдера в текущей сессии (например, `("hid", "\\\\?\\hid#vid_046d&pid_c548...#slot:1")` или `("ble", "peripheral:aa:bb:...")`).
 - **`HardwareKey`** — персистентный аппаратный признак, сохраняемый в таблице `device_aliases` для привязки новых `EndpointKey` к существующему `DeviceId`:
+  - `WindowsContainerId(String)`
+  - `BluetoothMac(String)` (канонизируется без разделителей)
   - `UsbVidPidSerial { vid, pid, serial }`
-  - `BluetoothMac(u64)` (для публичных/статических адресов)
-  - `WindowsContainerId(Uuid)`
-  - `ReceiverSlot { receiver_serial_or_path, slot: u8, child_model_id }`
-  - `VidPidModel { vid, pid, model_code }`
+  - `ReceiverChild { receiver_key, slot }`
+  - `InterfacePath(String)`
 
 Алгоритм `IdentityResolver`:
 1. Ищет любой из `HardwareKey` снимка в таблице `device_aliases`.
@@ -161,6 +161,13 @@ src/
 - Состояние `Connected` самого USB-ресивера **никогда** автоматически не означает `Connected` для дочернего устройства — статус дочернего устройства определяется протоколом ресивера или активностью его слота.
 - Если ресивер распознан и за ним обнаружены дочерние устройства, в основном списке по умолчанию показываются дочерние устройства (с бейджем ресивера), а сам ресивер скрывается из главного списка (доступен в деталях/фильтре «Показать ресиверы»).
 - Если протокол ресивера неизвестен (универсальный HID-этап), ресивер отображается как самостоятельное устройство с `BatteryState::Unsupported`, чтобы пользователь видел его присутствие в системе.
+
+Реализация (этап 6):
+
+- `EndpointSnapshot` несёт `receiver_slot` и `parent_receiver: Option<EndpointKey>`; дочерний `EndpointKey` — `<путь ресивера>#<slot>`.
+- Вендорский протокол возвращает `Vec<VendorDevice>`: несколько логических устройств за одной коллекцией (Logitech-слоты 1–6, имя и тип из `0x0005`).
+- `DiscoveryService` связывает дочерний узел с ресивером в любом порядке обнаружения и сохраняет `parent_receiver_id` в БД.
+- Реестр `providers::manufacturers::PROTOCOLS` — единственный белый список `SafeQuery`; точное совпадение `VID:PID` и vendor-коллекции.
 
 ### 4.3. Многокомпонентные батареи (`BatterySlot`)
 

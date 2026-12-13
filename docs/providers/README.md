@@ -13,6 +13,36 @@ USB-приёмник, кабель или HID. Документы описыва
 | **experimental** | Формат выведен из захвата или одного устройства; требует проверки. |
 | **local** | Проверено в этом репозитории на доступном оборудовании. |
 
+## Что реализовано
+
+Реестр `src/providers/manufacturers/mod.rs` — это и есть белый список
+`SafeQuery`: протокол вне `PROTOCOLS` не опрашивается, мутирующих команд нет.
+Чтение возвращает список логических устройств (`VendorDevice`), поэтому
+ресивер может отдать несколько зарядов сразу (слоты Logitech).
+
+| Модуль | Семейство | Транспорт чтения |
+|---|---|---|
+| `compx.rs` | Compx/Pulsar/VXE/ATK/Lamzu/Redragon/… | output `08 04`, fallback feature |
+| `logitech.rs` | HID++ 2.0 (слоты 1–6, имя и тип через `0x0005`) | короткий/длинный отчёт |
+| `razer.rs` | 90-байтный отчёт | feature, fallback output |
+| `steelseries.rs` | Aerox `D2`, Rival `AA 01` | output |
+| `asus.rs` | ROG `12 07` | feature, fallback output |
+| `hyperx.rs` | Haste 2 / Cloud III / Cloud II | output |
+| `sinowealth.rs` | Glorious, WLmouse, Lamzu Maya X | feature-мейлбокс `0x83` |
+| `vaxee.rs` | VAXEE 4K/кабель | feature + GetFeature |
+| `keychron.rs` | Ultra-Link, Nape Pro | feature, fallback output |
+| `atk.rs` | ATK V75X | output `04` + `1A` |
+| `nzxt.rs` | Lift Elite | output + чтение `97` |
+| `alienware.rs` | Pro Wireless Keyboard | feature + фильтр `a1` |
+| `mchose.rs` | MCHOSE G7 | output `55 30 …` |
+| `urx.rs` | Core75 | VIA custom get |
+| `am_infinity.rs` | AM Infinity 8K | poll `F7` → `05` |
+| `jbl.rs` | Quantum 350/360/610/810 | feature `0x49` |
+
+Не реализованы (описаны, ждут железа): Corsair bragi/slipstream, ASUS OMNI
+pair list, Logitech HID++ 1.0, гарнитуры Razer/SteelSeries/HyperX Cloud Core,
+MCHOSE M7/A7/A5, G-Wolves, Lofree, JBL 910.
+
 ## Семейства протоколов
 
 | Семейство | Транспорт | Запрос | Поле заряда | Зарядка | Документ |

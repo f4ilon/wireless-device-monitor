@@ -89,7 +89,7 @@
 - [x] `MetadataOnly` / `PassiveRead` для стандартных страниц `0x84` (Power Device), `0x85` (Battery System) и HID Battery Strength через `HidP_*` без отправки команд.
 - [x] `SafeQuery` только через белый список `VID:PID + usage_page + usage_id`; список пуст до исследования вендоров, мутирующие команды запрещены.
 - [x] Запрет DPI/подсветки/макросов/прошивки: модуль работает только с feature/input-отчётами на чтение.
-- [~] Топология «USB-ресивер ↔ дочерние устройства» по слотам: ресиверы распознаются по имени, но маппинг слотов требует протокола вендора — перенесено в этап 5.
+- [x] Топология «USB-ресивер ↔ дочерние устройства» по слотам: ресиверы распознаются по имени; дочерние узлы и `parent_receiver` реализованы в этапе 6.
 - [x] Backoff 5/15/60 секунд для занятых HID-устройств (конфликт с фирменным ПО).
 - [x] Тесты: 82 unit-теста, 4 ignored (BLE/PnP/HID-железо).
 - [x] PR #8: squash-merge в `main`, ветка удалена.
@@ -115,27 +115,38 @@
 
 ## Следующая задача
 
-- [ ] Этап 6 — интеграции производителей (см. ниже).
+- [ ] Этап 6 (продолжение): аппаратная проверка реализованных протоколов и оставшиеся семейства (см. ниже).
+- [ ] Этап 7 — системный интерфейс Windows 11.
 
 ## Запланировано
 
 ### Этап 6 — интеграции производителей
 
-- [ ] `docs/providers/logitech.md` (Unifying, Bolt, Lightspeed).
-- [ ] `docs/providers/razer.md` (HyperSpeed, Bluetooth).
-- [ ] `docs/providers/steelseries.md`, `corsair.md`, `asus-rog.md`, `hyperx.md`.
-- [ ] Для каждого вендора: VID/PID, report ID, команда `SafeQuery`, формат ответа, поведение в сне, ограничения.
-- [ ] Тестовые устройства и записанные фикстуры отчётов.
+Реализовано в `src/providers/manufacturers/` (реестр `SafeQuery`, только чтение заряда/статуса):
 
-### Этап 6 — интеграции производителей
-
-- [ ] Logitech.
-- [ ] Razer.
-- [ ] SteelSeries.
-- [ ] Corsair.
-- [ ] ASUS / ROG.
-- [ ] HyperX.
-- [ ] Остальные вендоры по мере появления документированных протоколов.
+- [x] `Compx` — 17-байтные кадры: Pulsar, VXE/ATK, Hitscan, iRocks, Zaopin, Redragon, Dark Project, Teevolution, Corsair Sabre v2 Pro.
+- [x] `Logitech` — HID++ 2.0 `0x1004/0x1000/0x1001`, слоты приёмника 1–6, имя и тип устройства (`0x0005`), HID++ 1.0 не реализован.
+- [x] `Razer` — 90-байтный отчёт, `0x07/0x80/0x84`, CRC, transaction id мыши.
+- [x] `SteelSeries` — `0xD2`/`0x92` (Aerox) и `AA 01` (Rival); гарнитуры Arctis не реализованы.
+- [x] `Asus` — `12 07` для кабеля и приёмника Harpe II.
+- [x] `HyperX` — Pulsefire Haste 2, Cloud III, Cloud II Wireless.
+- [x] `Sinowealth` — Glorious, WLmouse, Lamzu Maya X (feature-мейлбокс `0x83`).
+- [x] `Vaxee` — `0e a5 0b/10` на `0xFF05`.
+- [x] `Keychron` — `b3 06` → `b4 06`.
+- [x] `AtkKeyboard` — V75X, output `04` + request id + `1A`.
+- [x] `Nzxt` — `4e 02 81 00 b0` → `4e 02 97`.
+- [x] `Alienware` — `0e a1` Pro Wireless Keyboard.
+- [x] `MchoseG7` — `00 55 30 a5 ...` → `aa 30`.
+- [x] `Urx` — VIA custom value 7.
+- [x] `AmInfinity` — poll `F7` → status `05`.
+- [x] `Jbl` — Quantum 350/360/610/810: feature `0x68`/`0x49`.
+- [x] Топология: дочерние устройства приёмника — отдельные узлы с `ReceiverChild`/`receiver_slot`, `parent_receiver` пишется в БД и связывается в любом порядке обнаружения.
+- [x] Реестр `SafeQuery`: протокол вне `PROTOCOLS` не опрашивается; мутирующих команд нет.
+- [x] Тесты: 145 unit-теста (парсеры, реестр, слоты, parent-связь).
+- [x] Локальная проверка Compx `3554:F53C`: 90 %, дочерний узел с `ReceiverChild`; остальные семейства ждут железа.
+- [ ] Аппаратная проверка остальных устройств (Bluetooth-адаптер выключен, HID-коллекции мыши/клавиатуры отдают `ACCESS_DENIED`).
+- [ ] Оставшиеся семейства: Corsair (bragi/slipstream), ASUS OMNI pair list, Logitech HID++ 1.0, Razer/SteelSeries гарнитуры, MCHOSE M7/A7/A5, G-Wolves, NZXT — при появлении доступа к железу.
+- [x] `docs/compatibility.md`: матрица источников и статусов.
 
 ### Этап 7 — системный интерфейс Windows 11
 
