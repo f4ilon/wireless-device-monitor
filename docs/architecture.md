@@ -226,6 +226,8 @@ $$\text{Connected} > \text{Sleeping} > \text{Paired} > \text{Disconnected} > \te
 
 ### 6.2. Обработка сна и выхода ОС из сна (`PowerStateMonitor`)
 
+Реализация в `platform/system_events` использует `PowerRegisterSuspendResumeNotification` и `CM_Register_Notification` (CfgMgr32) вместо WinRT `DeviceWatcher`: это не требует message loop и покрывает задачи пере-энумерации.
+
 - При получении системного события `PBT_APMSUSPEND` координатор приостанавливает периодический опрос и фиксирует время засыпания.
 - При получении `PBT_APMRESUMEAUTOMATIC` включается **Grace Period (5 секунд)**:
   - События `EndpointRemoved` не переводят устройства в `Disconnected` немедленно.

@@ -60,15 +60,36 @@ impl ProviderWorker for WindowsPnpProvider {
     }
 
     fn run(self: Box<Self>, commands: Receiver<ProviderCommand>, events: Sender<ProviderEvent>) {
+        let mut paused = false;
         loop {
             let command = match commands.recv_timeout(RESCAN_INTERVAL) {
                 Ok(command) => command,
-                Err(RecvTimeoutError::Timeout) => ProviderCommand::Enumerate,
+                Err(RecvTimeoutError::Timeout) => {
+                    if paused {
+                        continue;
+                    }
+                    ProviderCommand::Enumerate
+                }
                 Err(RecvTimeoutError::Disconnected) => break,
             };
 
             match command {
-                ProviderCommand::Enumerate | ProviderCommand::SystemResume => {
+                ProviderCommand::Enumerate => match enumerate_present() {
+                    Ok(snapshots) => {
+                        let _ = events.send(ProviderEvent::EndpointsDiscovered {
+                            provider: ProviderId::new(PROVIDER_ID),
+                            snapshots,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = events.send(ProviderEvent::ProviderDiagnostic {
+                            provider: ProviderId::new(PROVIDER_ID),
+                            error: ProviderError::new(error.to_string()),
+                        });
+                    }
+                },
+                ProviderCommand::SystemResume => {
+                    paused = false;
                     match enumerate_present() {
                         Ok(snapshots) => {
                             let _ = events.send(ProviderEvent::EndpointsDiscovered {
@@ -84,6 +105,7 @@ impl ProviderWorker for WindowsPnpProvider {
                         }
                     }
                 }
+                ProviderCommand::Suspend => paused = true,
                 ProviderCommand::Refresh(_) => {
                     // PnP is metadata-only in this stage; no battery reads.
                 }
