@@ -9,7 +9,7 @@ use thiserror::Error;
 use tracing::{info, warn};
 
 /// Version of the `config.json` schema understood by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 300;
 const DEFAULT_LOW_BATTERY_THRESHOLD: u8 = 20;
@@ -45,6 +45,8 @@ pub struct Config {
     pub history_retention_days: u16,
     /// Start the application at user sign-in.
     pub start_with_windows: bool,
+    /// Closing the window hides it to the tray instead of exiting.
+    pub close_to_tray: bool,
     /// UI theme preference.
     pub theme: ThemePreference,
 }
@@ -57,6 +59,7 @@ impl Default for Config {
             low_battery_threshold: DEFAULT_LOW_BATTERY_THRESHOLD,
             history_retention_days: DEFAULT_HISTORY_RETENTION_DAYS,
             start_with_windows: false,
+            close_to_tray: true,
             theme: ThemePreference::default(),
         }
     }
@@ -211,6 +214,7 @@ mod tests {
         assert_eq!(config.low_battery_threshold, 20);
         assert_eq!(config.history_retention_days, 30);
         assert!(!config.start_with_windows);
+        assert!(config.close_to_tray);
         assert_eq!(config.theme, ThemePreference::System);
     }
 
@@ -287,5 +291,7 @@ mod tests {
         };
         assert_eq!(config.poll_interval_secs, 900);
         assert_eq!(config.low_battery_threshold, 20);
+        assert!(config.close_to_tray);
+        assert!(!config.start_with_windows);
     }
 }

@@ -41,6 +41,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut AppState) -> SettingsOutcome {
                     ui.add_space(10.0);
                     list_options(ui, state, &colors);
                     ui.add_space(10.0);
+                    behavior(ui, state, &colors, &mut outcome);
+                    ui.add_space(10.0);
                     hidden_devices(ui, state, &colors, &mut outcome);
                     ui.add_space(10.0);
                     about(ui, &colors);
@@ -155,6 +157,41 @@ fn list_options(ui: &mut egui::Ui, state: &mut AppState, colors: &Palette) {
         ui.checkbox(
             &mut state.show_hidden,
             "Показывать скрытые устройства в списке",
+        );
+    });
+}
+
+fn behavior(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    colors: &Palette,
+    outcome: &mut SettingsOutcome,
+) {
+    section(ui, "Поведение", colors, |ui| {
+        if ui
+            .checkbox(
+                &mut state.close_to_tray,
+                "Сворачивать в трей при закрытии окна",
+            )
+            .changed()
+        {
+            outcome.changed = true;
+        }
+        if ui
+            .checkbox(
+                &mut state.start_with_windows,
+                "Запускать при входе в Windows",
+            )
+            .changed()
+        {
+            outcome.changed = true;
+        }
+        ui.label(
+            RichText::new(
+                "Автозапуск добавляет приложение в HKCU\\…\\Run только по вашему согласию.",
+            )
+            .size(11.0)
+            .color(colors.muted),
         );
     });
 }

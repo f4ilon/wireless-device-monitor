@@ -747,6 +747,42 @@ pub fn purge_history(connection: &Connection, older_than: i64) -> Result<usize, 
         .map_err(StorageError::from)
 }
 
+/// Lists all persisted notification hysteresis states.
+///
+/// # Errors
+///
+/// Returns a storage error when the query fails.
+pub fn list_notification_states(
+    connection: &Connection,
+) -> Result<Vec<NotificationStateRow>, StorageError> {
+    let mut statement = connection.prepare(
+        "SELECT device_id, slot, alert_kind, is_armed, last_triggered_at,
+                last_triggered_pct
+         FROM notification_state",
+    )?;
+    let rows = statement.query_map([], map_notification)?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(StorageError::from)
+}
+
+/// Stores a per-device low-battery threshold override; `None` falls back to
+/// the global configuration value.
+///
+/// # Errors
+///
+/// Returns a storage error when the update fails.
+pub fn set_low_battery_threshold(
+    connection: &Connection,
+    device_id: &DeviceId,
+    threshold: Option<u8>,
+) -> Result<(), StorageError> {
+    connection.execute(
+        "UPDATE devices SET low_battery_threshold = ?2 WHERE id = ?1",
+        params![device_id.as_str(), threshold],
+    )?;
+    Ok(())
+}
+
 /// Reads notification hysteresis state.
 ///
 /// # Errors

@@ -49,6 +49,10 @@ pub enum StorageCommand {
         device_id: DeviceId,
         hidden: bool,
     },
+    SetLowBatteryThreshold {
+        device_id: DeviceId,
+        threshold: Option<u8>,
+    },
     UpdateDeviceMetadata {
         device_id: DeviceId,
         canonical_name: String,
@@ -274,6 +278,31 @@ impl StorageWorker {
         })
     }
 
+    /// Stores a per-device low-battery threshold override.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the writer thread has stopped.
+    pub fn set_low_battery_threshold(
+        &self,
+        device_id: &DeviceId,
+        threshold: Option<u8>,
+    ) -> Result<(), StorageError> {
+        self.send(StorageCommand::SetLowBatteryThreshold {
+            device_id: device_id.clone(),
+            threshold,
+        })
+    }
+
+    /// Persists one notification hysteresis state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the writer thread has stopped.
+    pub fn put_notification_state(&self, state: &NotificationStateRow) -> Result<(), StorageError> {
+        self.send(StorageCommand::PutNotificationState(state.clone()))
+    }
+
     /// Records the receiver a device is connected through.
     ///
     /// # Errors
@@ -468,6 +497,12 @@ fn apply_command(connection: &Connection, command: &StorageCommand) -> Result<()
         }
         StorageCommand::SetHidden { device_id, hidden } => {
             repository::set_device_hidden(connection, device_id, *hidden)?;
+        }
+        StorageCommand::SetLowBatteryThreshold {
+            device_id,
+            threshold,
+        } => {
+            repository::set_low_battery_threshold(connection, device_id, *threshold)?;
         }
         StorageCommand::UpdateDeviceMetadata {
             device_id,

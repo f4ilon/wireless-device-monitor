@@ -1,13 +1,16 @@
+use std::collections::HashMap;
+
 use eframe::egui::Color32;
 
 use crate::{
     config::ThemePreference,
     core::{
-        battery::BatteryState,
+        battery::{BatterySlot, BatteryState},
         connection::ConnectionState,
-        device::{Device, DeviceCategory},
+        device::{Device, DeviceCategory, DeviceId},
     },
     platform::ThemeMode,
+    storage::repository::NotificationStateRow,
 };
 
 /// Quick filter above the device list.
@@ -68,9 +71,18 @@ pub struct AppState {
     pub show_receivers: bool,
     /// Devices hidden by the user are listed in settings and can be shown here.
     pub show_hidden: bool,
+    /// Closing the window hides it to the tray instead of exiting.
+    pub close_to_tray: bool,
+    /// Run at user sign-in (explicit consent only).
+    pub start_with_windows: bool,
+    /// Persisted notification hysteresis states are loaded from the database.
+    pub alerts_loaded: bool,
+    /// Last known hysteresis state per device and slot.
+    pub alert_states: HashMap<(DeviceId, BatterySlot), NotificationStateRow>,
 }
 
 impl AppState {
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn new(
         theme: ThemeMode,
@@ -78,6 +90,8 @@ impl AppState {
         accent: Color32,
         high_contrast: bool,
         low_battery_threshold: u8,
+        close_to_tray: bool,
+        start_with_windows: bool,
         devices: Vec<Device>,
     ) -> Self {
         Self {
@@ -91,6 +105,10 @@ impl AppState {
             low_battery_threshold,
             show_receivers: false,
             show_hidden: false,
+            close_to_tray,
+            start_with_windows,
+            alerts_loaded: false,
+            alert_states: HashMap::new(),
         }
     }
 
@@ -201,6 +219,7 @@ mod tests {
             name: name.to_owned(),
             custom_name: None,
             is_hidden: false,
+            low_battery_threshold: None,
             vendor: None,
             model: None,
             category,
@@ -236,6 +255,8 @@ mod tests {
             Color32::WHITE,
             false,
             20,
+            true,
+            false,
             devices,
         )
     }
