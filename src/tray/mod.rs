@@ -664,17 +664,17 @@ fn battery_pixels(percent: Option<u8>, charging: bool, light_taskbar: bool) -> V
         }
     };
 
-    // Rounded battery body: 12×10 logical pixels at (1, 3)..(12, 12).
-    for x in 3..=10 {
+    // Wide rounded battery body: 14×10 logical pixels at (0, 3)..(13, 12).
+    for x in 2..=11 {
         set(x, 3, foreground);
         set(x, 12, foreground);
     }
-    for &(x, y) in &[(2, 4), (11, 4), (2, 11), (11, 11)] {
+    for &(x, y) in &[(1, 4), (12, 4), (1, 11), (12, 11)] {
         set(x, y, foreground);
     }
     for y in 5..=10 {
-        set(1, y, foreground);
-        set(12, y, foreground);
+        set(0, y, foreground);
+        set(13, y, foreground);
     }
     // Terminal nub on the right.
     for y in 6..=9 {
@@ -694,11 +694,11 @@ fn battery_pixels(percent: Option<u8>, charging: bool, light_taskbar: bool) -> V
         let width = if level == 0 {
             0
         } else {
-            ((8 * level + 50) / 100).clamp(1, 8)
+            ((10 * level + 50) / 100).clamp(1, 10)
         };
         for y in 5..=10 {
             for dx in 0..width {
-                set(3 + dx, y, fill_color);
+                set(2 + dx, y, fill_color);
             }
         }
     }
@@ -813,9 +813,9 @@ mod tests {
         assert_eq!(pixel(&normal, 6 * ICON_SCALE, 3 * ICON_SCALE), 0xFF1A_1A1A);
         // Terminal nub.
         assert_eq!(pixel(&normal, 14 * ICON_SCALE, 6 * ICON_SCALE), 0xFF1A_1A1A);
-        // Monochrome fill at 86 % (7 of 8 logical pixels) leaves the last column empty.
+        // Monochrome fill at 86 % (9 of 10 logical pixels) leaves the last column empty.
         assert_eq!(pixel(&normal, 4 * ICON_SCALE, 6 * ICON_SCALE), 0xFF1A_1A1A);
-        assert_eq!(pixel(&normal, 10 * ICON_SCALE, 6 * ICON_SCALE), 0);
+        assert_eq!(pixel(&normal, 11 * ICON_SCALE, 6 * ICON_SCALE), 0);
     }
 
     #[test]
