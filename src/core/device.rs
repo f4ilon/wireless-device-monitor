@@ -154,6 +154,8 @@ pub struct Device {
     pub name: String,
     pub custom_name: Option<String>,
     pub is_hidden: bool,
+    /// Per-device low-battery threshold override (`None` uses the global one).
+    pub low_battery_threshold: Option<u8>,
     pub vendor: Option<String>,
     pub model: Option<String>,
     pub category: DeviceCategory,
@@ -193,6 +195,7 @@ mod tests {
             name: "System name".to_owned(),
             custom_name: Some("My mouse".to_owned()),
             is_hidden: false,
+            low_battery_threshold: None,
             vendor: None,
             model: None,
             category: DeviceCategory::Mouse,

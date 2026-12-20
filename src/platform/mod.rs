@@ -1,3 +1,4 @@
+pub mod autostart;
 pub mod single_instance;
 pub mod system_events;
 pub mod theme;

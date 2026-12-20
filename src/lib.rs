@@ -7,6 +7,7 @@ pub mod logging;
 pub mod platform;
 pub mod providers;
 pub mod storage;
+pub mod tray;
 pub mod ui;
 
 use anyhow::Context as _;
@@ -39,8 +40,15 @@ pub fn run() -> anyhow::Result<()> {
         poll_interval_secs = config.poll_interval_secs,
         low_battery_threshold = config.low_battery_threshold,
         retention_days = config.history_retention_days,
+        close_to_tray = config.close_to_tray,
+        start_with_windows = config.start_with_windows,
         "configuration loaded"
     );
+    if config.start_with_windows
+        && let Err(error) = platform::autostart::set_enabled(true)
+    {
+        tracing::warn!(%error, "failed to refresh the autostart registry value");
+    }
 
     let storage = storage::Storage::open(platform::paths::db_path(), config.history_retention_days)
         .context("failed to open the database")?;
@@ -91,6 +99,10 @@ pub fn run() -> anyhow::Result<()> {
         options,
         Box::new(move |creation_context| {
             ui::theme::apply(&creation_context.egui_ctx, theme, accent, high_contrast);
+            let tray = tray::Tray::start(creation_context.egui_ctx.clone());
+            if tray.is_none() {
+                tracing::warn!("tray icon could not be created");
+            }
             Ok(Box::new(app::WdmApp::new(
                 config,
                 config_path,
@@ -99,6 +111,7 @@ pub fn run() -> anyhow::Result<()> {
                 high_contrast,
                 initial_devices,
                 discovery,
+                tray,
             )))
         }),
     )

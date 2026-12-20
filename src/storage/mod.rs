@@ -115,6 +115,17 @@ impl Storage {
         repository::list_aliases(&self.read, device_id)
     }
 
+    /// Lists persisted notification hysteresis states.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error when the query fails.
+    pub fn notification_states(
+        &self,
+    ) -> Result<Vec<repository::NotificationStateRow>, StorageError> {
+        repository::list_notification_states(&self.read)
+    }
+
     /// Returns the history window for one slot.
     ///
     /// # Errors
