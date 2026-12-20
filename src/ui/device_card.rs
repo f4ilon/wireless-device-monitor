@@ -18,6 +18,7 @@ pub enum CardAction {
     SetHidden(bool),
     Merge,
     Unmerge,
+    ToggleTray,
 }
 
 /// Renders one device card and returns the requested action.
@@ -119,6 +120,17 @@ pub fn show(
                         .clicked()
                     {
                         action = Some(CardAction::Unmerge);
+                    }
+                    if ui
+                        .small_button(if device.is_favorite {
+                            "Из трея"
+                        } else {
+                            "В трей"
+                        })
+                        .on_hover_text("Показывать заряд устройства отдельной иконкой в трее")
+                        .clicked()
+                    {
+                        action = Some(CardAction::ToggleTray);
                     }
                 });
             });

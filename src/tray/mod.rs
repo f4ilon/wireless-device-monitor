@@ -3,9 +3,12 @@
 //! The tray owns a hidden message-only window on its own thread. Its context
 //! menu lists the current devices and actions; menu clicks are forwarded to
 //! the UI thread as [`TrayEvent`]s, and the egui context is asked to repaint so
-//! the app drains them even while its window is hidden.
+//! the app drains them even while its window is hidden. Pinned devices get
+//! their own tray icon drawn as a colored battery indicator.
 
 use std::{
+    collections::HashMap,
+    ffi::c_void,
     mem::size_of,
     sync::{
         Arc, OnceLock,
@@ -20,6 +23,10 @@ use tracing::{debug, warn};
 use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+            DeleteObject, HGDIOBJ,
+        },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Shell::{
@@ -27,36 +34,57 @@ use windows::{
                 NIM_MODIFY, NOTIFY_ICON_DATA_FLAGS, NOTIFYICONDATAW, Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
-                AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-                DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HWND_MESSAGE,
-                IDI_APPLICATION, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
-                PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD,
-                TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-                WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+                AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+                DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
+                GetMessageW, HICON, HWND_MESSAGE, ICONINFO, IDI_APPLICATION, LoadIconW,
+                MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+                SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+                TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+                WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
             },
         },
     },
-    core::PCWSTR,
+    core::{BOOL, PCWSTR},
 };
 
 const TRAY_ICON_ID: u32 = 1;
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
+const TRAY_SYNC_MESSAGE: u32 = WM_APP + 2;
 const EVENT_OPEN: usize = 1;
 const EVENT_QUIT: usize = 2;
 const EVENT_DEVICE_BASE: usize = 100;
 const MAX_TRAY_DEVICES: usize = 40;
+const MAX_TRAY_ICONS: usize = 6;
+const FIRST_PINNED_ICON_ID: u32 = 100;
 const TRAY_CLASS: &str = "WdmTrayMessageWindow";
 
-/// One device line shown in the tray context menu.
+/// One device line shown in the tray context menu; pinned devices also get
+/// their own battery icon in the tray.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayDevice {
+    pub id: String,
     pub name: String,
     pub percent: Option<u8>,
+    pub charging: Option<bool>,
+    pub pinned: bool,
 }
 
 impl TrayDevice {
     fn menu_label(&self) -> String {
         match self.percent {
+            Some(percent) if self.charging == Some(true) => {
+                format!("{} — {percent}% (зарядка)", self.name)
+            }
+            Some(percent) => format!("{} — {percent}%", self.name),
+            None => format!("{} — нет данных", self.name),
+        }
+    }
+
+    fn tooltip(&self) -> String {
+        match self.percent {
+            Some(percent) if self.charging == Some(true) => {
+                format!("{} — {percent}% (зарядка)", self.name)
+            }
             Some(percent) => format!("{} — {percent}%", self.name),
             None => format!("{} — нет данных", self.name),
         }
@@ -70,9 +98,37 @@ pub enum TrayEvent {
     Quit,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IconKey {
+    percent: Option<u8>,
+    charging: Option<bool>,
+    tooltip: String,
+}
+
+struct IconSlot {
+    uid: u32,
+    /// Raw `HICON` handle; stored as an integer so the shared state stays
+    /// `Send + Sync`.
+    icon: isize,
+    key: IconKey,
+}
+
+impl IconSlot {
+    fn hicon(&self) -> HICON {
+        HICON(self.icon as *mut c_void)
+    }
+}
+
+#[derive(Default)]
+struct IconState {
+    slots: HashMap<String, IconSlot>,
+    next_uid: u32,
+}
+
 struct TrayShared {
     hwnd: AtomicIsize,
     devices: std::sync::Mutex<Vec<TrayDevice>>,
+    icons: std::sync::Mutex<IconState>,
     events: std::sync::Mutex<Sender<TrayEvent>>,
     repaint: egui::Context,
 }
@@ -87,7 +143,7 @@ impl TrayShared {
 
     fn hwnd(&self) -> Option<HWND> {
         let value = self.hwnd.load(Ordering::Relaxed);
-        (value != 0).then_some(HWND(value as *mut core::ffi::c_void))
+        (value != 0).then_some(HWND(value as *mut c_void))
     }
 }
 
@@ -110,6 +166,10 @@ impl Tray {
         let shared = Arc::new(TrayShared {
             hwnd: AtomicIsize::new(0),
             devices: std::sync::Mutex::new(Vec::new()),
+            icons: std::sync::Mutex::new(IconState {
+                slots: HashMap::new(),
+                next_uid: FIRST_PINNED_ICON_ID,
+            }),
             events: std::sync::Mutex::new(event_tx),
             repaint,
         });
@@ -136,24 +196,18 @@ impl Tray {
         }
     }
 
-    /// Replaces the device list shown in the menu and tooltip.
+    /// Replaces the device list shown in the menu, tooltip and pinned icons.
     pub fn update_devices(&self, devices: Vec<TrayDevice>) {
-        let count = devices.len();
         let mut list = devices;
         list.truncate(MAX_TRAY_DEVICES);
         if let Ok(mut guard) = self.shared.devices.lock() {
             *guard = list;
         }
         if let Some(hwnd) = self.shared.hwnd() {
-            let mut nid = base_nid(hwnd);
-            nid.uFlags = NIF_TIP;
-            copy_wide(
-                &mut nid.szTip,
-                &format!("Wireless Device Monitor — устройств: {count}"),
-            );
-            // SAFETY: `nid` is fully initialized for this thread's own icon.
+            // SAFETY: posting to our own message-only window; the tray thread
+            // performs all Shell_NotifyIcon updates.
             unsafe {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                let _ = PostMessageW(Some(hwnd), TRAY_SYNC_MESSAGE, WPARAM(0), LPARAM(0));
             }
         }
     }
@@ -169,7 +223,7 @@ impl Tray {
         let Some(hwnd) = self.shared.hwnd() else {
             return;
         };
-        let mut nid = base_nid(hwnd);
+        let mut nid = base_nid(hwnd, TRAY_ICON_ID);
         nid.uFlags = NIF_INFO;
         copy_wide(&mut nid.szInfoTitle, title);
         copy_wide(&mut nid.szInfo, body);
@@ -245,7 +299,7 @@ fn tray_thread(shared: &Arc<TrayShared>, ready: Sender<bool>) {
 
     // SAFETY: LoadIconW with IDI_APPLICATION returns a shared system icon.
     let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
-    let mut nid = base_nid(hwnd);
+    let mut nid = base_nid(hwnd, TRAY_ICON_ID);
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = TRAY_CALLBACK_MESSAGE;
     nid.hIcon = icon;
@@ -262,6 +316,7 @@ fn tray_thread(shared: &Arc<TrayShared>, ready: Sender<bool>) {
         return;
     }
     debug!("tray icon added");
+    sync_icons(shared, hwnd);
     let _ = ready.send(true);
 
     let mut message = MSG::default();
@@ -295,8 +350,17 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        TRAY_SYNC_MESSAGE => {
+            if let Some(shared) = TRAY_STATE.get() {
+                sync_icons(shared, hwnd);
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
-            let mut nid = base_nid(hwnd);
+            if let Some(shared) = TRAY_STATE.get() {
+                remove_all_icons(shared, hwnd);
+            }
+            let mut nid = base_nid(hwnd, TRAY_ICON_ID);
             nid.uFlags = NOTIFY_ICON_DATA_FLAGS(0);
             // SAFETY: removes only the icon owned by this window.
             unsafe {
@@ -313,6 +377,135 @@ unsafe extern "system" fn wnd_proc(
             // SAFETY: default handling for unprocessed messages.
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
+    }
+}
+
+fn remove_all_icons(shared: &TrayShared, hwnd: HWND) {
+    let Ok(mut state) = shared.icons.lock() else {
+        return;
+    };
+    for (_, slot) in state.slots.drain() {
+        let mut nid = base_nid(hwnd, slot.uid);
+        nid.uFlags = NOTIFY_ICON_DATA_FLAGS(0);
+        // SAFETY: removing icons previously added by this tray thread.
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            let _ = DestroyIcon(slot.hicon());
+        }
+    }
+}
+
+/// Reconciles per-device battery icons with the pinned devices. Runs on the
+/// tray thread, which owns the `Shell_NotifyIcon` icon ids.
+fn sync_icons(shared: &TrayShared, hwnd: HWND) {
+    let devices: Vec<TrayDevice> = shared
+        .devices
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    let Ok(mut state) = shared.icons.lock() else {
+        return;
+    };
+
+    let desired: Vec<&TrayDevice> = devices
+        .iter()
+        .filter(|device| device.pinned)
+        .take(MAX_TRAY_ICONS)
+        .collect();
+
+    let stale: Vec<String> = state
+        .slots
+        .keys()
+        .filter(|id| !desired.iter().any(|device| &device.id == *id))
+        .cloned()
+        .collect();
+    for id in stale {
+        if let Some(slot) = state.slots.remove(&id) {
+            debug!(device_id = %id, uid = slot.uid, "pinned tray icon removed");
+            let mut nid = base_nid(hwnd, slot.uid);
+            nid.uFlags = NOTIFY_ICON_DATA_FLAGS(0);
+            // SAFETY: removing icons previously added by this tray thread.
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                let _ = DestroyIcon(slot.hicon());
+            }
+        }
+    }
+
+    for device in desired {
+        let key = IconKey {
+            percent: device.percent,
+            charging: device.charging,
+            tooltip: device.tooltip(),
+        };
+        if state
+            .slots
+            .get(&device.id)
+            .is_some_and(|slot| slot.key == key)
+        {
+            continue;
+        }
+        let Some(icon) = battery_icon(device.percent, device.charging == Some(true)) else {
+            continue;
+        };
+        if let Some(slot) = state.slots.get_mut(&device.id) {
+            let mut nid = base_nid(hwnd, slot.uid);
+            nid.uFlags = NIF_ICON | NIF_TIP;
+            nid.hIcon = icon;
+            copy_wide(&mut nid.szTip, &key.tooltip);
+            // SAFETY: modifying an icon previously added by this tray thread.
+            let changed = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+            if changed.as_bool() {
+                // SAFETY: the old icon handle is owned by us and replaced.
+                unsafe {
+                    let _ = DestroyIcon(slot.hicon());
+                }
+                slot.icon = icon.0 as isize;
+                slot.key = key;
+            } else {
+                // SAFETY: the new icon was not installed.
+                unsafe {
+                    let _ = DestroyIcon(icon);
+                }
+            }
+        } else {
+            let uid = state.next_uid;
+            state.next_uid = state.next_uid.saturating_add(1);
+            let mut nid = base_nid(hwnd, uid);
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uCallbackMessage = TRAY_CALLBACK_MESSAGE;
+            nid.hIcon = icon;
+            copy_wide(&mut nid.szTip, &key.tooltip);
+            // SAFETY: adding a new icon for this tray window.
+            let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+            if added.as_bool() {
+                debug!(device = %device.name, uid, "pinned tray icon added");
+                state.slots.insert(
+                    device.id.clone(),
+                    IconSlot {
+                        uid,
+                        icon: icon.0 as isize,
+                        key,
+                    },
+                );
+            } else {
+                // SAFETY: icon was not installed.
+                unsafe {
+                    let _ = DestroyIcon(icon);
+                }
+            }
+        }
+    }
+
+    let mut main = base_nid(hwnd, TRAY_ICON_ID);
+    main.uFlags = NIF_TIP;
+    copy_wide(
+        &mut main.szTip,
+        &format!("Wireless Device Monitor — устройств: {}", devices.len()),
+    );
+    // SAFETY: updating the tooltip of our main tray icon.
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &main);
     }
 }
 
@@ -378,15 +571,129 @@ fn show_menu(hwnd: HWND) {
     }
 }
 
-fn base_nid(hwnd: HWND) -> NOTIFYICONDATAW {
+fn base_nid(hwnd: HWND, uid: u32) -> NOTIFYICONDATAW {
     let mut nid = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
-        uID: TRAY_ICON_ID,
+        uID: uid,
         ..Default::default()
     };
     nid.Anonymous.uTimeout = 10_000;
     nid
+}
+
+const ICON_SIZE: i32 = 16;
+const ICON_PIXELS: usize = 256;
+
+/// Draws a 16×16 battery icon: outline, proportional fill colored by level,
+/// and a white charging bolt overlay.
+fn battery_icon(percent: Option<u8>, charging: bool) -> Option<HICON> {
+    let mut pixels = [0u32; ICON_PIXELS];
+    let (fill, outline) = match percent {
+        Some(level) if level <= 20 => (0xFFF0_5A5A, 0xFFFF_FFFF),
+        Some(level) if level <= 40 => (0xFFF0_B445, 0xFFFF_FFFF),
+        Some(_) => (0xFF4F_C96A, 0xFFFF_FFFF),
+        None => (0xFF9A_A0A6, 0xFF9A_A0A6),
+    };
+    let mut set = |x: i32, y: i32, color: u32| {
+        if (0..ICON_SIZE).contains(&x) && (0..ICON_SIZE).contains(&y) {
+            pixels[(y * ICON_SIZE + x) as usize] = color;
+        }
+    };
+
+    // Battery tip and outline.
+    for y in 6..=9 {
+        for x in 13..=14 {
+            set(x, y, outline);
+        }
+    }
+    for x in 1..=12 {
+        set(x, 3, outline);
+        set(x, 12, outline);
+    }
+    for y in 3..=12 {
+        set(1, y, outline);
+        set(12, y, outline);
+    }
+
+    if let Some(level) = percent {
+        let width = (10 * i32::from(level.min(100)) + 50) / 100;
+        for y in 4..=11 {
+            for x in 0..width {
+                set(2 + x, y, fill);
+            }
+        }
+    }
+
+    if charging {
+        const BOLT: &[(i32, i32)] = &[
+            (8, 3),
+            (9, 3),
+            (7, 4),
+            (8, 4),
+            (6, 5),
+            (7, 5),
+            (5, 6),
+            (6, 6),
+            (7, 6),
+            (8, 6),
+            (9, 6),
+            (10, 6),
+            (7, 7),
+            (6, 8),
+            (7, 8),
+            (5, 9),
+            (6, 9),
+        ];
+        for &(x, y) in BOLT {
+            set(x, y, 0xFFFF_FFFF);
+        }
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: ICON_SIZE,
+            biHeight: -ICON_SIZE,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    // SAFETY: creates a top-down 32bpp DIB section and returns its pointer.
+    let color_bitmap =
+        unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
+    if bits.is_null() {
+        // SAFETY: releasing the bitmap created above.
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(color_bitmap.0));
+        }
+        return None;
+    }
+    // SAFETY: `bits` points to ICON_PIXELS u32 values in the DIB section.
+    unsafe {
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u32>(), ICON_PIXELS);
+    }
+    // SAFETY: creates an empty monochrome mask; alpha comes from the color DIB.
+    let mask_bitmap = unsafe { CreateBitmap(ICON_SIZE, ICON_SIZE, 1, 1, None) };
+    let info = ICONINFO {
+        fIcon: BOOL(1),
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask_bitmap,
+        hbmColor: color_bitmap,
+    };
+    // SAFETY: both bitmaps are valid and owned by this call.
+    let icon = unsafe { CreateIconIndirect(&info) }.ok();
+    // SAFETY: CreateIconIndirect copies the bitmaps, so they can be released.
+    unsafe {
+        let _ = DeleteObject(HGDIOBJ(color_bitmap.0));
+        let _ = DeleteObject(HGDIOBJ(mask_bitmap.0));
+    }
+    icon
 }
 
 fn wide(value: &str) -> Vec<u16> {
@@ -403,4 +710,47 @@ fn copy_wide(destination: &mut [u16], value: &str) {
         length += 1;
     }
     destination[length] = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_show_level_and_charging() {
+        let device = TrayDevice {
+            id: "d1".into(),
+            name: "Mouse".into(),
+            percent: Some(15),
+            charging: Some(false),
+            pinned: true,
+        };
+        assert_eq!(device.menu_label(), "Mouse — 15%");
+        let charging = TrayDevice {
+            charging: Some(true),
+            ..device.clone()
+        };
+        assert_eq!(charging.tooltip(), "Mouse — 15% (зарядка)");
+        let unknown = TrayDevice {
+            percent: None,
+            ..device
+        };
+        assert_eq!(unknown.menu_label(), "Mouse — нет данных");
+    }
+
+    #[test]
+    fn creates_battery_icons_for_levels_and_charging() {
+        for percent in [None, Some(0), Some(15), Some(30), Some(80), Some(100)] {
+            let icon = battery_icon(percent, false).expect("battery icon");
+            // SAFETY: destroys the icon created by battery_icon.
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
+        }
+        let charging = battery_icon(Some(50), true).expect("charging icon");
+        // SAFETY: destroys the icon created by battery_icon.
+        unsafe {
+            let _ = DestroyIcon(charging);
+        }
+    }
 }

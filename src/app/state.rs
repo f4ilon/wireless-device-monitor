@@ -219,6 +219,7 @@ mod tests {
             name: name.to_owned(),
             custom_name: None,
             is_hidden: false,
+            is_favorite: false,
             low_battery_threshold: None,
             vendor: None,
             model: None,

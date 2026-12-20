@@ -171,6 +171,25 @@ impl WdmApp {
                 UiAction::Card(device_id, CardAction::SetHidden(hidden)) => {
                     self.set_hidden(&device_id, hidden);
                 }
+                UiAction::Card(device_id, CardAction::ToggleTray) => {
+                    let favorite = self
+                        .state
+                        .devices
+                        .iter()
+                        .find(|device| device.id == device_id)
+                        .is_some_and(|device| !device.is_favorite);
+                    if let Some(device) = self
+                        .state
+                        .devices
+                        .iter_mut()
+                        .find(|device| device.id == device_id)
+                    {
+                        device.is_favorite = favorite;
+                    }
+                    if let Err(error) = self.discovery.set_favorite(&device_id, favorite) {
+                        warn!(%error, "failed to update tray pin");
+                    }
+                }
                 UiAction::Card(device_id, CardAction::Merge) => {
                     self.merge = Some(device_id);
                 }
@@ -568,9 +587,15 @@ fn tray_devices(state: &AppState) -> Vec<TrayDevice> {
                 && device.category != DeviceCategory::Receiver
                 && !state.is_hidden_receiver(device)
         })
-        .map(|device| TrayDevice {
-            name: device.display_name().to_owned(),
-            percent: device.battery.primary().map(|reading| reading.percent()),
+        .map(|device| {
+            let primary = device.battery.primary();
+            TrayDevice {
+                id: device.id.as_str().to_owned(),
+                name: device.display_name().to_owned(),
+                percent: primary.map(|reading| reading.percent()),
+                charging: primary.and_then(|reading| reading.charging()),
+                pinned: device.is_favorite,
+            }
         })
         .collect();
     devices.sort_by_key(|left| left.name.to_lowercase());

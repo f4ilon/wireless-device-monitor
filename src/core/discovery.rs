@@ -65,6 +65,10 @@ pub enum UiCommand {
         device_id: DeviceId,
         threshold: Option<u8>,
     },
+    SetFavorite {
+        device_id: DeviceId,
+        favorite: bool,
+    },
     RequestNotificationStates,
     PutNotificationState(crate::storage::repository::NotificationStateRow),
 }
@@ -204,6 +208,22 @@ impl DiscoveryHandle {
         self.commands.send(UiCommand::SetThreshold {
             device_id: device_id.clone(),
             threshold,
+        })
+    }
+
+    /// Marks or unmarks a device as pinned to the tray.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the discovery thread has stopped.
+    pub fn set_favorite(
+        &self,
+        device_id: &DeviceId,
+        favorite: bool,
+    ) -> Result<(), std::sync::mpsc::SendError<UiCommand>> {
+        self.commands.send(UiCommand::SetFavorite {
+            device_id: device_id.clone(),
+            favorite,
         })
     }
 
@@ -571,6 +591,7 @@ impl DiscoveryService {
                     name: snapshot.name.clone(),
                     custom_name: None,
                     is_hidden: false,
+                    is_favorite: false,
                     low_battery_threshold: None,
                     vendor: snapshot.vendor.clone(),
                     model: snapshot.model.clone(),
@@ -936,6 +957,19 @@ impl DiscoveryService {
                     let _ = writer.set_low_battery_threshold(&device_id, threshold);
                 }
             }
+            UiCommand::SetFavorite {
+                device_id,
+                favorite,
+            } => {
+                let Some(device) = self.devices.get_mut(&device_id) else {
+                    return;
+                };
+                device.is_favorite = favorite;
+                self.dirty = true;
+                if let Some(writer) = self.storage.handle() {
+                    let _ = writer.set_favorite(&device_id, favorite);
+                }
+            }
             UiCommand::RequestNotificationStates => {
                 let states = self.storage.notification_states().unwrap_or_default();
                 let _ = self.notify_tx.send(states);
@@ -1029,6 +1063,7 @@ pub fn load_initial_devices(storage: &Storage) -> Result<Vec<Device>, StorageErr
             name: row.canonical_name.clone(),
             custom_name: row.custom_name.clone(),
             is_hidden: row.is_hidden,
+            is_favorite: row.is_favorite,
             low_battery_threshold: row.low_battery_threshold,
             vendor: row.vendor.clone(),
             model: row.model.clone(),
@@ -1180,6 +1215,7 @@ mod tests {
             name: "Test mouse".into(),
             custom_name: None,
             is_hidden: false,
+            is_favorite: false,
             low_battery_threshold: None,
             vendor: None,
             model: None,
@@ -1293,6 +1329,7 @@ mod tests {
                 name: "Test mouse".into(),
                 custom_name: None,
                 is_hidden: false,
+                is_favorite: false,
                 low_battery_threshold: None,
                 vendor: None,
                 model: None,
@@ -1358,6 +1395,7 @@ mod tests {
                 name: "Test mouse".into(),
                 custom_name: None,
                 is_hidden: false,
+                is_favorite: false,
                 low_battery_threshold: None,
                 vendor: None,
                 model: None,

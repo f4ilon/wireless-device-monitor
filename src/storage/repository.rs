@@ -765,6 +765,23 @@ pub fn list_notification_states(
         .map_err(StorageError::from)
 }
 
+/// Stores whether a device shows its own battery icon in the tray.
+///
+/// # Errors
+///
+/// Returns a storage error when the update fails.
+pub fn set_device_favorite(
+    connection: &Connection,
+    device_id: &DeviceId,
+    favorite: bool,
+) -> Result<(), StorageError> {
+    connection.execute(
+        "UPDATE devices SET is_favorite = ?2 WHERE id = ?1",
+        params![device_id.as_str(), favorite],
+    )?;
+    Ok(())
+}
+
 /// Stores a per-device low-battery threshold override; `None` falls back to
 /// the global configuration value.
 ///
