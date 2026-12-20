@@ -53,6 +53,10 @@ pub enum StorageCommand {
         device_id: DeviceId,
         threshold: Option<u8>,
     },
+    SetFavorite {
+        device_id: DeviceId,
+        favorite: bool,
+    },
     UpdateDeviceMetadata {
         device_id: DeviceId,
         canonical_name: String,
@@ -294,6 +298,18 @@ impl StorageWorker {
         })
     }
 
+    /// Marks a device as pinned to the tray.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the writer thread has stopped.
+    pub fn set_favorite(&self, device_id: &DeviceId, favorite: bool) -> Result<(), StorageError> {
+        self.send(StorageCommand::SetFavorite {
+            device_id: device_id.clone(),
+            favorite,
+        })
+    }
+
     /// Persists one notification hysteresis state.
     ///
     /// # Errors
@@ -503,6 +519,12 @@ fn apply_command(connection: &Connection, command: &StorageCommand) -> Result<()
             threshold,
         } => {
             repository::set_low_battery_threshold(connection, device_id, *threshold)?;
+        }
+        StorageCommand::SetFavorite {
+            device_id,
+            favorite,
+        } => {
+            repository::set_device_favorite(connection, device_id, *favorite)?;
         }
         StorageCommand::UpdateDeviceMetadata {
             device_id,

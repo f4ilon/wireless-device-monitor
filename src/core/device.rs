@@ -154,6 +154,8 @@ pub struct Device {
     pub name: String,
     pub custom_name: Option<String>,
     pub is_hidden: bool,
+    /// Show this device as its own battery icon in the system tray.
+    pub is_favorite: bool,
     /// Per-device low-battery threshold override (`None` uses the global one).
     pub low_battery_threshold: Option<u8>,
     pub vendor: Option<String>,
@@ -195,6 +197,7 @@ mod tests {
             name: "System name".to_owned(),
             custom_name: Some("My mouse".to_owned()),
             is_hidden: false,
+            is_favorite: false,
             low_battery_threshold: None,
             vendor: None,
             model: None,
