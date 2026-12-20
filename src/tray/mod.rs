@@ -102,6 +102,7 @@ pub enum TrayEvent {
 struct IconKey {
     percent: Option<u8>,
     charging: Option<bool>,
+    light_taskbar: bool,
     tooltip: String,
 }
 
@@ -432,10 +433,12 @@ fn sync_icons(shared: &TrayShared, hwnd: HWND) {
         }
     }
 
+    let light_taskbar = crate::platform::taskbar_uses_light_theme();
     for device in desired {
         let key = IconKey {
             percent: device.percent,
             charging: device.charging,
+            light_taskbar,
             tooltip: device.tooltip(),
         };
         if state
@@ -445,7 +448,8 @@ fn sync_icons(shared: &TrayShared, hwnd: HWND) {
         {
             continue;
         }
-        let Some(icon) = battery_icon(device.percent, device.charging == Some(true)) else {
+        let Some(icon) = battery_icon(device.percent, device.charging == Some(true), light_taskbar)
+        else {
             continue;
         };
         if let Some(slot) = state.slots.get_mut(&device.id) {
@@ -582,74 +586,18 @@ fn base_nid(hwnd: HWND, uid: u32) -> NOTIFYICONDATAW {
     nid
 }
 
-const ICON_SIZE: i32 = 16;
-const ICON_PIXELS: usize = 256;
+const LOGICAL_SIZE: i32 = 16;
+const ICON_SCALE: i32 = 2;
+const ICON_SIZE: i32 = LOGICAL_SIZE * ICON_SCALE;
+const ICON_PIXELS: usize = (ICON_SIZE * ICON_SIZE) as usize;
 
-/// Draws a 16×16 battery icon: outline, proportional fill colored by level,
-/// and a white charging bolt overlay.
-fn battery_icon(percent: Option<u8>, charging: bool) -> Option<HICON> {
-    let mut pixels = [0u32; ICON_PIXELS];
-    let (fill, outline) = match percent {
-        Some(level) if level <= 20 => (0xFFF0_5A5A, 0xFFFF_FFFF),
-        Some(level) if level <= 40 => (0xFFF0_B445, 0xFFFF_FFFF),
-        Some(_) => (0xFF4F_C96A, 0xFFFF_FFFF),
-        None => (0xFF9A_A0A6, 0xFF9A_A0A6),
-    };
-    let mut set = |x: i32, y: i32, color: u32| {
-        if (0..ICON_SIZE).contains(&x) && (0..ICON_SIZE).contains(&y) {
-            pixels[(y * ICON_SIZE + x) as usize] = color;
-        }
-    };
-
-    // Battery tip and outline.
-    for y in 6..=9 {
-        for x in 13..=14 {
-            set(x, y, outline);
-        }
-    }
-    for x in 1..=12 {
-        set(x, 3, outline);
-        set(x, 12, outline);
-    }
-    for y in 3..=12 {
-        set(1, y, outline);
-        set(12, y, outline);
-    }
-
-    if let Some(level) = percent {
-        let width = (10 * i32::from(level.min(100)) + 50) / 100;
-        for y in 4..=11 {
-            for x in 0..width {
-                set(2 + x, y, fill);
-            }
-        }
-    }
-
-    if charging {
-        const BOLT: &[(i32, i32)] = &[
-            (8, 3),
-            (9, 3),
-            (7, 4),
-            (8, 4),
-            (6, 5),
-            (7, 5),
-            (5, 6),
-            (6, 6),
-            (7, 6),
-            (8, 6),
-            (9, 6),
-            (10, 6),
-            (7, 7),
-            (6, 8),
-            (7, 8),
-            (5, 9),
-            (6, 9),
-        ];
-        for &(x, y) in BOLT {
-            set(x, y, 0xFFFF_FFFF);
-        }
-    }
-
+/// Draws a tray battery icon in the style of the Windows 11 system battery:
+/// a rounded outline with a terminal nub, a proportional fill, and a
+/// lightning bolt when charging. Levels up to 40 % use the amber warning fill,
+/// charging uses green, and other levels are monochrome in the taskbar's
+/// foreground color.
+fn battery_icon(percent: Option<u8>, charging: bool, light_taskbar: bool) -> Option<HICON> {
+    let pixels = battery_pixels(percent, charging, light_taskbar);
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -696,6 +644,102 @@ fn battery_icon(percent: Option<u8>, charging: bool) -> Option<HICON> {
     icon
 }
 
+fn battery_pixels(percent: Option<u8>, charging: bool, light_taskbar: bool) -> Vec<u32> {
+    let mut pixels = vec![0u32; ICON_PIXELS];
+    let foreground = if light_taskbar {
+        0xFF1A_1A1A
+    } else {
+        0xFFFF_FFFF
+    };
+
+    let mut set = |x: i32, y: i32, color: u32| {
+        for dy in 0..ICON_SCALE {
+            for dx in 0..ICON_SCALE {
+                let px = x * ICON_SCALE + dx;
+                let py = y * ICON_SCALE + dy;
+                if (0..ICON_SIZE).contains(&px) && (0..ICON_SIZE).contains(&py) {
+                    pixels[(py * ICON_SIZE + px) as usize] = color;
+                }
+            }
+        }
+    };
+
+    // Rounded battery body: 12×10 logical pixels at (1, 3)..(12, 12).
+    for x in 3..=10 {
+        set(x, 3, foreground);
+        set(x, 12, foreground);
+    }
+    for &(x, y) in &[(2, 4), (11, 4), (2, 11), (11, 11)] {
+        set(x, y, foreground);
+    }
+    for y in 5..=10 {
+        set(1, y, foreground);
+        set(12, y, foreground);
+    }
+    // Terminal nub on the right.
+    for y in 6..=9 {
+        set(14, y, foreground);
+        set(15, y, foreground);
+    }
+
+    if let Some(level) = percent {
+        let fill_color = if charging {
+            0xFF3D_CB5A
+        } else if level <= 40 {
+            0xFFF0_A21C
+        } else {
+            foreground
+        };
+        let level = i32::from(level.min(100));
+        let width = if level == 0 {
+            0
+        } else {
+            ((8 * level + 50) / 100).clamp(1, 8)
+        };
+        for y in 5..=10 {
+            for dx in 0..width {
+                set(3 + dx, y, fill_color);
+            }
+        }
+    }
+
+    if charging {
+        const BOLT: &[(i32, i32)] = &[
+            (9, 1),
+            (10, 1),
+            (8, 2),
+            (9, 2),
+            (7, 3),
+            (8, 3),
+            (6, 4),
+            (7, 4),
+            (4, 5),
+            (5, 5),
+            (6, 5),
+            (7, 5),
+            (8, 5),
+            (9, 5),
+            (10, 5),
+            (7, 6),
+            (8, 6),
+            (9, 6),
+            (7, 7),
+            (8, 7),
+            (6, 8),
+            (7, 8),
+            (5, 9),
+            (6, 9),
+            (4, 10),
+            (5, 10),
+        ];
+        for &(x, y) in BOLT {
+            set(x, y, foreground);
+        }
+    }
+
+    pixels
+}
+
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -740,17 +784,64 @@ mod tests {
 
     #[test]
     fn creates_battery_icons_for_levels_and_charging() {
-        for percent in [None, Some(0), Some(15), Some(30), Some(80), Some(100)] {
-            let icon = battery_icon(percent, false).expect("battery icon");
+        for light in [false, true] {
+            for percent in [None, Some(0), Some(15), Some(30), Some(80), Some(100)] {
+                let icon = battery_icon(percent, false, light).expect("battery icon");
+                // SAFETY: destroys the icon created by battery_icon.
+                unsafe {
+                    let _ = DestroyIcon(icon);
+                }
+            }
+            let charging = battery_icon(Some(50), true, light).expect("charging icon");
             // SAFETY: destroys the icon created by battery_icon.
             unsafe {
-                let _ = DestroyIcon(icon);
+                let _ = DestroyIcon(charging);
             }
         }
-        let charging = battery_icon(Some(50), true).expect("charging icon");
-        // SAFETY: destroys the icon created by battery_icon.
-        unsafe {
-            let _ = DestroyIcon(charging);
-        }
+    }
+
+    fn pixel(pixels: &[u32], x: i32, y: i32) -> u32 {
+        pixels[(y * ICON_SIZE + x) as usize]
+    }
+
+    #[test]
+    fn battery_shape_matches_system_style() {
+        let normal = battery_pixels(Some(86), false, true);
+        // Transparent outside the battery.
+        assert_eq!(pixel(&normal, 0, 0), 0);
+        // Rounded outline in the taskbar foreground color.
+        assert_eq!(pixel(&normal, 6 * ICON_SCALE, 3 * ICON_SCALE), 0xFF1A_1A1A);
+        // Terminal nub.
+        assert_eq!(pixel(&normal, 14 * ICON_SCALE, 6 * ICON_SCALE), 0xFF1A_1A1A);
+        // Monochrome fill at 86 % (7 of 8 logical pixels) leaves the last column empty.
+        assert_eq!(pixel(&normal, 4 * ICON_SCALE, 6 * ICON_SCALE), 0xFF1A_1A1A);
+        assert_eq!(pixel(&normal, 10 * ICON_SCALE, 6 * ICON_SCALE), 0);
+    }
+
+    #[test]
+    fn low_and_charging_levels_use_system_colors() {
+        let low = battery_pixels(Some(35), false, false);
+        assert_eq!(pixel(&low, 4 * ICON_SCALE, 6 * ICON_SCALE), 0xFFF0_A21C);
+        // Dark taskbar outline is white.
+        assert_eq!(pixel(&low, 6 * ICON_SCALE, 3 * ICON_SCALE), 0xFFFF_FFFF);
+
+        let charging = battery_pixels(Some(50), true, true);
+        // Green fill around the bolt.
+        assert_eq!(
+            pixel(&charging, 4 * ICON_SCALE, 6 * ICON_SCALE),
+            0xFF3D_CB5A
+        );
+        // Foreground bolt pixel inside the battery.
+        assert_eq!(
+            pixel(&charging, 7 * ICON_SCALE, 5 * ICON_SCALE),
+            0xFF1A_1A1A
+        );
+    }
+
+    #[test]
+    fn unknown_level_is_an_empty_outline() {
+        let unknown = battery_pixels(None, false, true);
+        assert_eq!(pixel(&unknown, 4 * ICON_SCALE, 6 * ICON_SCALE), 0);
+        assert_eq!(pixel(&unknown, 6 * ICON_SCALE, 3 * ICON_SCALE), 0xFF1A_1A1A);
     }
 }

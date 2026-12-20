@@ -45,6 +45,36 @@ pub fn system_theme() -> ThemeMode {
     }
 }
 
+/// Returns true when the Windows taskbar uses the light theme.
+///
+/// Tray glyphs should use a dark foreground on a light taskbar and a light
+/// foreground on a dark taskbar, like the system battery indicator.
+#[must_use]
+pub fn taskbar_uses_light_theme() -> bool {
+    let Some(value) = read_personalize_dword(windows::core::w!("SystemUsesLightTheme")) else {
+        return system_theme() == ThemeMode::Light;
+    };
+    value != 0
+}
+
+/// Reads a DWORD from `HKCU\...\Themes\Personalize`.
+fn read_personalize_dword(name: windows::core::PCWSTR) -> Option<u32> {
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            name,
+            RRF_RT_REG_DWORD,
+            None,
+            Some(std::ptr::from_mut(&mut value).cast::<c_void>()),
+            Some(std::ptr::from_mut(&mut size)),
+        )
+    };
+    (status == ERROR_SUCCESS).then_some(value)
+}
+
 /// Reads the Windows accent color used by the taskbar and Start.
 ///
 /// `ColorizationColor` is stored as `0xAARRGGBB`. Returns `None` when the value

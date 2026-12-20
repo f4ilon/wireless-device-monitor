@@ -4,7 +4,7 @@ pub mod system_events;
 pub mod theme;
 pub mod window;
 
-pub use theme::{ThemeMode, high_contrast, system_accent, system_theme};
+pub use theme::{ThemeMode, high_contrast, system_accent, system_theme, taskbar_uses_light_theme};
 pub use window::{find_window, set_dark_title_bar};
 
 #[cfg(not(windows))]
