@@ -676,10 +676,9 @@ fn battery_pixels(percent: Option<u8>, charging: bool, light_taskbar: bool) -> V
         set(0, y, foreground);
         set(13, y, foreground);
     }
-    // Terminal nub on the right.
-    for y in 6..=9 {
+    // Tiny terminal nub on the right (1×2 logical pixels).
+    for y in 7..=8 {
         set(14, y, foreground);
-        set(15, y, foreground);
     }
 
     if let Some(level) = percent {
@@ -811,8 +810,10 @@ mod tests {
         assert_eq!(pixel(&normal, 0, 0), 0);
         // Rounded outline in the taskbar foreground color.
         assert_eq!(pixel(&normal, 6 * ICON_SCALE, 3 * ICON_SCALE), 0xFF1A_1A1A);
-        // Terminal nub.
-        assert_eq!(pixel(&normal, 14 * ICON_SCALE, 6 * ICON_SCALE), 0xFF1A_1A1A);
+        // Tiny terminal nub (1×2 logical pixels).
+        assert_eq!(pixel(&normal, 14 * ICON_SCALE, 7 * ICON_SCALE), 0xFF1A_1A1A);
+        assert_eq!(pixel(&normal, 14 * ICON_SCALE, 6 * ICON_SCALE), 0);
+        assert_eq!(pixel(&normal, 15 * ICON_SCALE, 7 * ICON_SCALE), 0);
         // Monochrome fill at 86 % (9 of 10 logical pixels) leaves the last column empty.
         assert_eq!(pixel(&normal, 4 * ICON_SCALE, 6 * ICON_SCALE), 0xFF1A_1A1A);
         assert_eq!(pixel(&normal, 11 * ICON_SCALE, 6 * ICON_SCALE), 0);
